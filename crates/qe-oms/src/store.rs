@@ -1,6 +1,8 @@
 use crate::model::{identifier, Event, OmsError, Order, RecordedEvent, SubmitOrder};
 use serde_json::Value;
-use sqlx::{postgres::PgPoolOptions, types::Json, PgPool, Postgres, Row, Transaction};
+use sqlx::{
+    pool::PoolConnection, postgres::PgPoolOptions, types::Json, PgPool, Postgres, Row, Transaction,
+};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -11,11 +13,42 @@ use uuid::Uuid;
 const MIGRATION: &str = include_str!("../../../db/migrations/0002_order_management.sql");
 const LEDGER: &str = include_str!("../../../db/migrations/0001_schema_migrations.sql");
 const OWNERSHIP: &str = include_str!("../../../db/migrations/0003_supabase_users.sql");
+const RUNTIME_ROLE: &str = include_str!("../../../db/migrations/0004_runtime_role.sql");
 
 #[derive(Clone)]
 pub struct Oms {
     pool: PgPool,
     reconciliation_slots: Arc<Semaphore>,
+}
+
+pub(crate) struct ReconciliationGuard {
+    connection: Option<PoolConnection<Postgres>>,
+    key: i64,
+}
+
+impl ReconciliationGuard {
+    pub(crate) async fn release(mut self) -> Result<(), OmsError> {
+        let connection = self.connection.as_mut().ok_or(OmsError::CorruptHistory)?;
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(&mut **connection)
+            .await?;
+        if !unlocked {
+            return Err(OmsError::CorruptHistory);
+        }
+        self.connection.take();
+        Ok(())
+    }
+}
+
+impl Drop for ReconciliationGuard {
+    fn drop(&mut self) {
+        if let Some(connection) = &mut self.connection {
+            // A cancelled reconciliation must not return a session-locked
+            // connection to the pool.
+            connection.close_on_drop();
+        }
+    }
 }
 
 fn now_ms() -> Result<i64, OmsError> {
@@ -40,9 +73,26 @@ impl Oms {
 
     /// Open the store, migrate and rebuild snapshots before serving requests.
     pub async fn open(url: &str) -> Result<Self, OmsError> {
-        let oms = Self::connect(url).await?;
-        oms.migrate().await?;
-        oms.recover().await?;
+        Self::open_with_connections(url, url).await
+    }
+
+    /// Apply migrations with a privileged connection, then retain only the
+    /// runtime connection for request processing.
+    pub async fn open_with_connections(
+        migration_url: &str,
+        runtime_url: &str,
+    ) -> Result<Self, OmsError> {
+        let migrator = Self::connect(migration_url).await?;
+        if let Err(error) = migrator.migrate().await {
+            migrator.close().await;
+            return Err(error);
+        }
+        migrator.close().await;
+        let oms = Self::connect(runtime_url).await?;
+        if let Err(error) = oms.recover().await {
+            oms.close().await;
+            return Err(error);
+        }
         Ok(oms)
     }
 
@@ -61,6 +111,7 @@ impl Oms {
             ("0001_schema_migrations", ""),
             ("0002_order_management", MIGRATION),
             ("0003_supabase_users", OWNERSHIP),
+            ("0004_runtime_role", RUNTIME_ROLE),
         ] {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM qe_schema_migrations WHERE version=$1)",
@@ -406,25 +457,33 @@ impl Oms {
     pub(crate) async fn reconciliation_lock(
         &self,
         id: Uuid,
-    ) -> Result<Option<(OwnedSemaphorePermit, Transaction<'static, Postgres>)>, OmsError> {
+    ) -> Result<Option<(OwnedSemaphorePermit, ReconciliationGuard)>, OmsError> {
         let permit = self
             .reconciliation_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| OmsError::CorruptHistory)?;
-        let mut tx = self.pool.begin().await?;
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
         let bytes: [u8; 8] = id.as_bytes()[..8]
             .try_into()
             .map_err(|_| OmsError::CorruptHistory)?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-            .bind(i64::from_be_bytes(bytes))
-            .fetch_one(&mut *tx)
+        let key = i64::from_be_bytes(bytes);
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *connection)
             .await?;
         if !locked {
             return Ok(None);
         }
-        Ok(Some((permit, tx)))
+        Ok(Some((
+            permit,
+            ReconciliationGuard {
+                connection: Some(connection),
+                key,
+            },
+        )))
     }
 
     /// Replay immutable history under a row lock, repairing derived snapshots.

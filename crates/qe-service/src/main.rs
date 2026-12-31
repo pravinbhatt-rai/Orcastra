@@ -22,7 +22,8 @@ async fn main() -> Result<(), ServiceError> {
         .init();
 
     // Migrations and recovery must finish before opening the HTTP listener.
-    let oms = Oms::open(config.database_url()?).await?;
+    let oms = Oms::open_with_connections(config.migration_database_url()?, config.database_url()?)
+        .await?;
     // Snapshot unresolved orders for operational reconciliation. No venue
     // submission is retried during startup.
     let mut after = None;

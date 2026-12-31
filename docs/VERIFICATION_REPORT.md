@@ -1,5 +1,10 @@
 # Verification Report
 
+> Historical verification snapshots follow. Their statuses describe the
+> repository at the time of each entry and are not the current acceptance
+> status. See [the Supabase and reconciliation completion report](SUPABASE_AND_RECONCILIATION_COMPLETION_REPORT.md)
+> for the current evidence and remaining gaps.
+
 ## Phase 0 gate
 
 The original workspace contained documentation and OS metadata only. The audit, target architecture, module ownership, event contracts, command inventory and implementation matrix were reviewed before Phase 1. No prior application or tests existed. No QuantPilot OS source was present in the workspace. Git history remains unavailable because the directory has no Git metadata.
@@ -186,7 +191,8 @@ Phase 5 remains IN_PROGRESS with authentication and account authorization outsta
 
 ## Phase 6 verification
 
-The user explicitly deferred the outstanding Phase 5 prerequisite gate.
+The Phase 5 prerequisite gate was still open at this snapshot. This entry does
+not establish that the gate was waived or change its acceptance criteria.
 Local regression checks were rerun. Authentication and Supabase connectivity
 were not verified by this work.
 
@@ -215,7 +221,7 @@ fee/slippage accounting remain unimplemented. Hosted CI was not run locally.
 ## Phase 7 prerequisite recheck
 
 The mandatory gate remains open. Previous authentication and Supabase
-verification remain deferred and were not verified in this recheck. Phase 7
+verification remained unverified in this recheck. Phase 7
 implementation has not started.
 
 - `cargo fmt --all -- --check` initially failed on existing formatting in

@@ -148,7 +148,14 @@ mod tests {
 
     fn protected_app(auth: SupabaseAuth) -> Router {
         Router::new()
-            .route("/protected", get(|| async { StatusCode::NO_CONTENT }))
+            .route(
+                "/protected",
+                get(
+                    |axum::Extension(user_id): axum::Extension<Uuid>| async move {
+                        Json(serde_json::json!({ "id": user_id }))
+                    },
+                ),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 auth,
                 require_authenticated_user,
@@ -174,25 +181,83 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_tokens_supabase_does_not_accept() {
-        let (url, server) =
-            auth_server(StatusCode::UNAUTHORIZED, json!({ "message": "bad token" })).await;
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            let (url, server) = auth_server(status, json!({ "message": "bad token" })).await;
+            let auth = SupabaseAuth::new(&url, "public-test-key").unwrap();
+            let response = protected_app(auth)
+                .oneshot(
+                    Request::builder()
+                        .uri("/protected")
+                        .header(AUTHORIZATION, "Bearer invalid")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_bearer_tokens_without_calling_auth() {
+        for value in ["", "Basic token", "Bearer", "Bearer one two"] {
+            assert!(
+                bearer_token(value).is_none(),
+                "accepted malformed {value:?}"
+            );
+        }
+        assert_eq!(bearer_token("bEaReR valid-token"), Some("valid-token"));
+    }
+
+    #[tokio::test]
+    async fn auth_outage_returns_service_unavailable() {
+        let (url, server) = auth_server(StatusCode::OK, json!({})).await;
+        server.abort();
         let auth = SupabaseAuth::new(&url, "public-test-key").unwrap();
         let response = protected_app(auth)
             .oneshot(
                 Request::builder()
                     .uri("/protected")
-                    .header(AUTHORIZATION, "Bearer invalid")
+                    .header(AUTHORIZATION, "Bearer valid")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        server.abort();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
-    async fn accepts_a_user_supabase_validates() {
+    async fn auth_rate_limit_and_server_errors_return_service_unavailable() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let (url, server) =
+                auth_server(status, json!({ "message": "temporarily unavailable" })).await;
+            let auth = SupabaseAuth::new(&url, "public-test-key").unwrap();
+            let response = protected_app(auth)
+                .oneshot(
+                    Request::builder()
+                        .uri("/protected")
+                        .header(AUTHORIZATION, "Bearer valid")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_and_propagates_the_supabase_verified_user_id() {
         let id = Uuid::new_v4();
         let (url, server) = auth_server(StatusCode::OK, json!({ "id": id })).await;
         let auth = SupabaseAuth::new(&url, "public-test-key").unwrap();
@@ -206,7 +271,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["id"], id.to_string());
         server.abort();
     }
 }

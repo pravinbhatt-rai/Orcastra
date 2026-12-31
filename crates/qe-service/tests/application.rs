@@ -36,6 +36,7 @@ fn start(address: &str, database: &str, supabase_url: Option<&str>) -> Service {
         )
         .env("SUPABASE_PUBLISHABLE_KEY", "test-publishable-key")
         .env_remove("SUPABASE_DB_URL")
+        .env_remove("SUPABASE_MIGRATOR_DB_URL")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     Service(command.spawn().unwrap())

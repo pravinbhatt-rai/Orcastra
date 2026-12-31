@@ -12,9 +12,9 @@ No real venue adapter is implemented. The fake adapter in the PostgreSQL integra
 - A pending cancellation remains unresolved while the venue still reports a live order. A confirmed cancellation updates the lifecycle.
 - A late confirmed fill after cancellation is appended to history. The order remains canceled unless the entire quantity has filled.
 - Repeating the same observation does not duplicate fills or history. A resolved issue is cleared through a recorded event.
-- PostgreSQL transaction locks coordinate workers across processes. A concurrent worker receives Busy. Venue lookup has a caller-supplied timeout.
+- PostgreSQL session advisory locks coordinate workers across processes without holding a transaction open during venue I/O. A concurrent worker receives Busy. Cancellation closes the locked connection to release the lock. Venue lookup has a caller-supplied timeout.
 
-A reconciliation run can apply several individually committed events. If a database failure interrupts it, retrying lookup reuses durable identifiers and replays only missing effects. The caller must retry unresolved work explicitly. There is no background scheduler or venue connection.
+A reconciliation run can apply several individually committed events. If a database failure interrupts it, retrying lookup reuses durable identifiers and replays only missing effects. `qe-oms` exposes a bounded worker with per-venue adapter registration, lookup timeouts, concurrency limits, exponential retry backoff and watch-channel shutdown. The service does not configure or start it because no venue adapter is deployed; retry state is process-local.
 
 ## Tests
 

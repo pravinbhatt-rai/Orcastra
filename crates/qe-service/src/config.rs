@@ -11,6 +11,7 @@ pub struct Config {
     pub mode: RuntimeMode,
     pub database_url: Option<String>,
     pub supabase_db_url: Option<String>,
+    pub supabase_migrator_db_url: Option<String>,
     pub supabase_url: Option<String>,
     pub supabase_publishable_key: Option<String>,
     pub cors_origin: Option<String>,
@@ -65,6 +66,9 @@ impl Config {
         if let Ok(value) = env::var("SUPABASE_DB_URL") {
             config.supabase_db_url = Some(value);
         }
+        if let Ok(value) = env::var("SUPABASE_MIGRATOR_DB_URL") {
+            config.supabase_migrator_db_url = Some(value);
+        }
         if let Ok(value) = env::var("SUPABASE_URL") {
             config.supabase_url = Some(value);
         }
@@ -86,24 +90,28 @@ impl Config {
     }
 
     pub fn database_url(&self) -> Result<&str, ConfigError> {
-        let value = self
-            .supabase_db_url
-            .as_deref()
-            .or(self.database_url.as_deref())
-            .ok_or_else(|| ConfigError::Invalid("database_url is required".into()))?;
-        let parsed = url::Url::parse(value).map_err(|_| {
-            ConfigError::Invalid("database_url must be a valid PostgreSQL URL".into())
-        })?;
-        if !matches!(parsed.scheme(), "postgres" | "postgresql")
-            || parsed.host_str().is_none()
-            || parsed.path().trim_matches('/').is_empty()
-        {
-            return Err(ConfigError::Invalid(
-                "database_url must use postgres or postgresql and include a host and database"
-                    .into(),
-            ));
-        }
+        let (name, value, require_tls) = if let Some(value) = self.supabase_db_url.as_deref() {
+            ("SUPABASE_DB_URL", value, true)
+        } else {
+            (
+                "database_url",
+                self.database_url
+                    .as_deref()
+                    .ok_or_else(|| ConfigError::Invalid("database_url is required".into()))?,
+                false,
+            )
+        };
+        validate_database_url(name, value, require_tls)?;
         Ok(value)
+    }
+
+    pub fn migration_database_url(&self) -> Result<&str, ConfigError> {
+        if let Some(value) = self.supabase_migrator_db_url.as_deref() {
+            validate_database_url("SUPABASE_MIGRATOR_DB_URL", value, true)?;
+            Ok(value)
+        } else {
+            self.database_url()
+        }
     }
 
     pub fn supabase_auth(&self) -> Result<(&str, &str), ConfigError> {
@@ -129,6 +137,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.mode == RuntimeMode::Paper {
+            return Err(ConfigError::Invalid(
+                "QE_MODE=paper is disabled until durable simulator, market-data, and OMS orchestration is available"
+                    .into(),
+            ));
+        }
         if !matches!(
             self.log_level.to_ascii_lowercase().as_str(),
             "trace" | "debug" | "info" | "warn" | "error"
@@ -140,6 +154,11 @@ impl Config {
         if self.supabase_url.is_some() != self.supabase_publishable_key.is_some() {
             return Err(ConfigError::Invalid(
                 "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be configured together".into(),
+            ));
+        }
+        if self.supabase_migrator_db_url.is_some() != self.supabase_db_url.is_some() {
+            return Err(ConfigError::Invalid(
+                "SUPABASE_DB_URL and SUPABASE_MIGRATOR_DB_URL must be configured together".into(),
             ));
         }
         if self
@@ -201,8 +220,35 @@ impl Config {
             }
         }
         self.database_url()?;
+        self.migration_database_url()?;
         Ok(())
     }
+}
+
+fn validate_database_url(name: &str, value: &str, require_tls: bool) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(value)
+        .map_err(|_| ConfigError::Invalid(format!("{name} must be a valid PostgreSQL URL")))?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql")
+        || parsed.host_str().is_none()
+        || parsed.path().trim_matches('/').is_empty()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must use postgres or postgresql and include a host and database"
+        )));
+    }
+    if require_tls {
+        let ssl_modes: Vec<_> = parsed
+            .query_pairs()
+            .filter(|(key, _)| key == "sslmode")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        if ssl_modes.len() != 1 || !matches!(ssl_modes[0].as_str(), "require" | "verify-full") {
+            return Err(ConfigError::Invalid(format!(
+                "{name} must specify exactly one sslmode=require or sslmode=verify-full"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,6 +282,14 @@ database_url = "postgres://qe:qe_dev_only@localhost/quant_execution_engine"
         let error =
             Config::from_toml(&invalid).expect_err("live mode is unavailable in foundation");
         assert!(error.to_string().contains("unknown variant"));
+    }
+
+    #[test]
+    fn rejects_paper_mode_until_service_orchestration_is_available() {
+        let invalid = VALID.replace("simulation", "paper");
+        let error = Config::from_toml(&invalid)
+            .expect_err("paper mode must not silently run without an execution path");
+        assert!(error.to_string().contains("durable simulator"));
     }
 
     #[test]
@@ -288,6 +342,47 @@ database_url = "postgres://qe:qe_dev_only@localhost/quant_execution_engine"
         assert_eq!(
             config.supabase_auth().unwrap(),
             ("https://project.supabase.co", "sb_publishable_test")
+        );
+    }
+
+    #[test]
+    fn requires_separate_tls_database_urls_for_supabase() {
+        let mut config = Config::from_toml(VALID).expect("valid base configuration");
+        config.supabase_db_url = Some(
+            "postgresql://qe_service:placeholder@db.example.supabase.co/postgres?sslmode=require"
+                .into(),
+        );
+        assert!(config.validate().is_err());
+
+        config.supabase_migrator_db_url = Some(
+            "postgresql://qe_migrator:placeholder@db.example.supabase.co/postgres?sslmode=verify-full"
+                .into(),
+        );
+        config
+            .validate()
+            .expect("both Supabase database roles are configured");
+        assert_eq!(
+            config.database_url().unwrap(),
+            config.supabase_db_url.as_deref().unwrap()
+        );
+        assert_eq!(
+            config.migration_database_url().unwrap(),
+            config.supabase_migrator_db_url.as_deref().unwrap()
+        );
+
+        config.supabase_db_url =
+            Some("postgresql://qe_service:placeholder@db.example.supabase.co/postgres".into());
+        assert!(
+            config.validate().is_err(),
+            "hosted connections must use TLS"
+        );
+        config.supabase_db_url = Some(
+            "postgresql://qe_service:placeholder@db.example.supabase.co/postgres?sslmode=require&sslmode=disable"
+                .into(),
+        );
+        assert!(
+            config.validate().is_err(),
+            "conflicting TLS modes are invalid"
         );
     }
 

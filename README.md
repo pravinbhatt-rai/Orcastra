@@ -41,7 +41,7 @@ The service reads `config/development.toml`, with `SUPABASE_DB_URL` preferred ov
 
 `GET /health` and `GET /ready` are public. All `/orders` routes require a valid Supabase access token in `Authorization: Bearer <token>`. New orders are scoped to the authenticated Supabase user; existing rows created before the ownership migration remain internal and are not exposed to users. The database migration enables row-level security on OMS tables so browser clients cannot bypass the Rust API through Supabase's Data API.
 
-Use the Supabase session pooler or another connection string supported by your deployment for `SUPABASE_DB_URL`. The database role must be able to run migrations, and server-side queries use that trusted role; never expose the database URL or a service-role key to the browser.
+Use TLS-enabled Supabase connection strings for both database roles. `SUPABASE_MIGRATOR_DB_URL` is used only to apply migrations and is closed before the service starts serving requests. `SUPABASE_DB_URL` is the restricted `qe_service` runtime role; create that role without `SUPERUSER`, `CREATEDB`, `CREATEROLE`, or `BYPASSRLS`. Migration 0004 grants it only OMS table access and a server-only RLS policy. Never expose either URL or a service-role key to the browser. See the [Supabase integration guide](docs/SUPABASE_INTEGRATION.md) before configuring a hosted project.
 
 Run the frontend separately:
 
@@ -55,7 +55,7 @@ npm run dev
 
 If port 5432 is occupied, set `QE_POSTGRES_PORT=15432` when running Compose and update `QE_DATABASE_URL` to use port 15432. Set `QE_CORS_ORIGIN` to the exact dashboard origin when it is not `http://localhost:3000`.
 
-The Rust service requires PostgreSQL and Supabase Auth configuration at startup. It applies OMS migrations and recovers snapshots before opening its listener.
+The Rust service requires PostgreSQL and Supabase Auth configuration at startup. It applies OMS migrations and recovers snapshots before opening its listener. `QE_MODE=paper` is currently rejected because the simulator is not durably orchestrated with HTTP orders and a market-data feed.
 
 ## Market data gateway
 

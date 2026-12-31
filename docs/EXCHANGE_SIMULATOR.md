@@ -23,7 +23,8 @@ For OMS integration, submit the order to `Oms`, register its UUID with
 cancellations received before acceptance, and uses stable report keys for
 OMS deduplication. Exchange errors are returned to the caller for handling.
 The caller must retain the mapping and replay inputs/deliveries to recover
-the simulator and its in-memory buffer after a restart. Use a unique venue
+the simulator and its in-memory buffer after a restart. The current service
+does not provide that durable run journal or a paper-trading HTTP path. Use a unique venue
 namespace per simulation run because exchange order IDs are scoped by venue.
 OMS timestamps and UUIDs are generated independently of virtual time.
 

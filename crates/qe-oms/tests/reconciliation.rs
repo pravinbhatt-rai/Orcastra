@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use qe_oms::{
-    Event, Oms, OrderType, ReconciliationIssue as Issue, ReconciliationResult as Outcome, Side,
-    Status, SubmitOrder, VenueAdapter, VenueError, VenueFill, VenueOrder, VenueState,
+    Event, Oms, OrderType, ReconciliationIssue as Issue, ReconciliationResult as Outcome,
+    ReconciliationWorker, ReconciliationWorkerConfig, Side, Status, SubmitOrder, VenueAdapter,
+    VenueError, VenueFill, VenueOrder, VenueState,
 };
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -15,6 +16,7 @@ use uuid::Uuid;
 
 struct FakeVenue {
     observation: Mutex<Option<VenueOrder>>,
+    lookup_calls: AtomicUsize,
     calls_to_submit_or_cancel: AtomicUsize,
     started: Notify,
     release: Notify,
@@ -25,6 +27,7 @@ impl FakeVenue {
     fn new(gated: bool) -> Self {
         Self {
             observation: Mutex::new(None),
+            lookup_calls: AtomicUsize::new(0),
             calls_to_submit_or_cancel: AtomicUsize::new(0),
             started: Notify::new(),
             release: Notify::new(),
@@ -39,6 +42,7 @@ impl FakeVenue {
 #[async_trait]
 impl VenueAdapter for FakeVenue {
     async fn lookup(&self, _: &str) -> Result<Option<VenueOrder>, VenueError> {
+        self.lookup_calls.fetch_add(1, Ordering::SeqCst);
         if self.gated {
             self.started.notify_one();
             self.release.notified().await;
@@ -55,6 +59,48 @@ impl VenueAdapter for FakeVenue {
             .fetch_add(1, Ordering::SeqCst);
         Err(VenueError::Uncertain)
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL in QE_OMS_TEST_DATABASE_URL"]
+async fn reconciliation_worker_processes_orders_and_shuts_down() {
+    let url = std::env::var("QE_OMS_TEST_DATABASE_URL").unwrap();
+    let oms = Oms::open(&url).await.unwrap();
+    let mut request = request();
+    request.venue = format!("worker-{}", Uuid::new_v4());
+    let order_id = oms.submit(request.clone()).await.unwrap().id;
+    let venue = Arc::new(FakeVenue::new(false));
+    venue.set(observation(&request, VenueState::New, vec![]));
+    let venues = [(
+        request.venue.clone(),
+        Arc::clone(&venue) as Arc<dyn VenueAdapter>,
+    )]
+    .into();
+    let config = ReconciliationWorkerConfig {
+        interval: Duration::from_millis(10),
+        lookup_timeout: Duration::from_secs(1),
+        retry_base: Duration::from_millis(10),
+        retry_max: Duration::from_millis(50),
+        batch_size: 1000,
+        concurrency: 2,
+    };
+    let mut worker = ReconciliationWorker::new(oms.clone(), venues, config).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move { worker.run(shutdown_rx).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if oms.get(order_id).await.unwrap().status == Status::New {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker should reconcile the pending order");
+    shutdown_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(venue.lookup_calls.load(Ordering::SeqCst) > 0);
+    oms.close().await;
 }
 
 fn request() -> SubmitOrder {
@@ -240,12 +286,51 @@ async fn concurrent_workers_and_database_failure() {
             second.reconcile(id, &venue, TIMEOUT).await.unwrap(),
             Outcome::Busy
         );
+        let bytes: [u8; 8] = id.as_bytes()[..8].try_into().unwrap();
+        let key = i64::from_be_bytes(bytes);
+        let observer = sqlx::PgPool::connect(&url).await.unwrap();
+        let transaction_open: Option<bool> = sqlx::query_scalar(
+            "SELECT a.xact_start IS NOT NULL \
+             FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+             WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 \
+             AND l.classid::bigint=(($1::bigint >> 32) & 4294967295) \
+             AND l.objid::bigint=($1::bigint & 4294967295) \
+             AND a.datname=current_database() AND a.pid<>pg_backend_pid()",
+        )
+        .bind(key)
+        .fetch_optional(&observer)
+        .await
+        .unwrap();
+        assert_eq!(transaction_open, Some(false));
+        observer.close().await;
         venue.release.notify_one();
     };
     let (result, ()) = tokio::join!(worker, contender);
     assert_eq!(result.unwrap(), Outcome::Resolved);
 
-    // Closing a separate pool during lookup makes the subsequent write fail.
+    let cancelled_venue = Arc::new(FakeVenue::new(true));
+    cancelled_venue.set(observation(&request, VenueState::New, vec![]));
+    let cancelled = {
+        let oms = first.clone();
+        let venue = Arc::clone(&cancelled_venue);
+        tokio::spawn(async move { oms.reconcile(id, venue.as_ref(), TIMEOUT).await })
+    };
+    cancelled_venue.started.notified().await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    let after_cancel = FakeVenue::new(false);
+    after_cancel.set(observation(&request, VenueState::New, vec![]));
+    let mut cancellation_result = Outcome::Busy;
+    for _ in 0..20 {
+        cancellation_result = first.reconcile(id, &after_cancel, TIMEOUT).await.unwrap();
+        if cancellation_result != Outcome::Busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cancellation_result, Outcome::Resolved);
+
+    // Closing a pool during venue I/O makes the subsequent write fail.
     let failing = Oms::connect(&url).await.unwrap();
     let failing_venue = FakeVenue::new(true);
     failing_venue.set(observation(
@@ -258,12 +343,14 @@ async fn concurrent_workers_and_database_failure() {
         failing_venue.started.notified().await;
         let close = failing.close();
         tokio::pin!(close);
-        tokio::select! {
-            _ = &mut close => panic!("pool closed while coordination transaction was active"),
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
+        let close_completed = tokio::select! {
+            _ = &mut close => true,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => false,
+        };
         failing_venue.release.notify_one();
-        close.await;
+        if !close_completed {
+            close.await;
+        }
     };
     let (result, ()) = tokio::join!(work, close);
     assert!(result.is_err());

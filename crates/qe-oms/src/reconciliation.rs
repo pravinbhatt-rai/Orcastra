@@ -70,8 +70,7 @@ impl Oms {
             }
             other => other,
         };
-        // The transaction owns only the coordination lock.
-        guard.rollback().await?;
+        guard.release().await?;
         result
     }
 

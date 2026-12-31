@@ -1,5 +1,31 @@
 # Implementation Status
 
+## Current status — 2026-12-31
+
+The historical phase matrices below are snapshots from earlier implementation
+gates; this section supersedes their stale current-state claims.
+
+- **Supabase Auth and ownership:** implemented in `qe-service` and `qe-oms`.
+  Requests verify bearer tokens with Supabase Auth; order access is scoped to
+  the verified user UUID.
+- **Database access:** OMS migrations 0001–0004 run through a migration-only
+  connection that closes before recovery and runtime access. Migration 0004
+  grants the separate `qe_service` runtime role bounded OMS permissions and an
+  RLS policy; hosted URLs require TLS.
+- **Reconciliation:** venue lookups now run without an open PostgreSQL
+  transaction. A session advisory lock is held on a dedicated connection and
+  is released safely on cancellation. A bounded, retrying worker is available
+  in the `qe-oms` library, but `qe-service` does not start it because no venue
+  adapter is configured.
+- **Simulator:** the deterministic library and OMS report bridge work in local
+  PostgreSQL tests. There is still no durable simulator run journal, automatic
+  HTTP order routing, or market-data-to-simulator service path. `QE_MODE=paper`
+  is rejected rather than silently running without execution orchestration.
+- **Verification:** mocked Auth and disposable local PostgreSQL checks pass.
+  Hosted Supabase testing is blocked pending explicit identification and
+  authorization of a dedicated development/test project and its test users.
+  No live venue operations were performed. Phase 7 work has not started.
+
 ## Phase 0 verification
 
 **VERIFIED.** The Phase 0 audit and architecture acceptance criteria were rechecked before Phase 1 work. The workspace had only `.DS_Store` and documentation, no Git metadata or pre-existing application implementation, and no QuantPilot OS component in this repository. There was no prior runtime to regression-test; no available tests/builds existed at that point.
@@ -122,6 +148,6 @@ The typed venue boundary and query-only reconciliation workflow are implemented 
 | Fees and slippage | IMPLEMENTED | Fill reports and scenario assertions | Durable cost ledger |
 | Faults and deterministic replay | IMPLEMENTED | Seeded scenario and failure tests | Durable simulator checkpoints |
 | OMS integration | VERIFIED locally | PostgreSQL integration test | Service orchestration |
-| Phase 5 prerequisite gate | DEFERRED | User explicitly waived the gate | Live Supabase deployment and reconciliation verification remain open |
+| Phase 5 prerequisite gate | NOT MET | Historical snapshot; current waiver is not established | Live Supabase deployment and reconciliation verification remain open |
 
 See [Exchange simulator](EXCHANGE_SIMULATOR.md) for assumptions and scope.

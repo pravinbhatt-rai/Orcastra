@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-31 — Supabase and reconciliation hardening
+
+- Separated migration and runtime PostgreSQL connections; added the restricted
+  `qe_service` grants/RLS migration and TLS validation for hosted URLs.
+- Made reconciliation use a cancellation-safe session advisory lock, without
+  retaining a database transaction across venue I/O.
+- Added a bounded `qe-oms` reconciliation worker with concurrency limits,
+  lookup timeouts, capped exponential backoff and graceful shutdown.
+- Added an explicitly gated hosted Supabase test; it was not run because no
+  dedicated development/test project was confirmed.
+- Kept paper mode disabled until durable simulator, market-data and OMS
+  orchestration is available.
+
 ## Phase 2 — Market data gateway
 
 - Added Binance Spot public ingestion, exact normalization, bounded reconnects, snapshot recovery and channel publishing.

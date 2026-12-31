@@ -30,7 +30,7 @@ Each mutation locks the order row, validates the transition, inserts the event a
 
 ## Recovery
 
-`Oms::open` applies migrations and replays history before returning. `recover` locks each order and rebuilds its snapshot from the ordered events, failing on invalid history. The snapshot is a derived read model. Use `reconciliation_candidates` to enumerate nonterminal orders after recovery.
+`Oms::open` applies migrations and replays history before returning. The service uses `Oms::open_with_connections`: a migration-only connection is closed immediately after schema changes, and a separate runtime connection performs recovery and serves requests. `recover` locks each order and rebuilds its snapshot from the ordered events, failing on invalid history. The snapshot is a derived read model. Use `reconciliation_candidates` to enumerate nonterminal orders after recovery.
 
 A restart cannot establish whether an external venue received a pending submission or cancellation. Preserve the uncertain state and compare it against authoritative venue order and fill records before applying normalized reports. Unknown or late fills after a terminal state require reconciliation. A query-only reconciliation workflow and typed adapter boundary are implemented. No real venue adapter or automatic resend is implemented. See [Venue reconciliation](VENUE_RECONCILIATION.md).
 
@@ -54,7 +54,7 @@ The mounted router provides:
 
 ## Operations and tests
 
-Set `SUPABASE_DB_URL` to the intended hosted database, or `QE_DATABASE_URL` for local PostgreSQL, before running:
+Set `SUPABASE_DB_URL` to the restricted runtime role and `SUPABASE_MIGRATOR_DB_URL` to the migration role for hosted Supabase. For local PostgreSQL, `QE_DATABASE_URL` can serve both roles:
 
 ~~~sh
 cargo run -p qe-oms --bin oms-admin -- migrate
