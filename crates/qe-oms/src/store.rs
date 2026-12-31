@@ -1,0 +1,366 @@
+use crate::model::{identifier, Event, OmsError, Order, RecordedEvent, SubmitOrder};
+use serde_json::Value;
+use sqlx::{postgres::PgPoolOptions, types::Json, PgPool, Postgres, Row, Transaction};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const MIGRATION: &str = include_str!("../../../db/migrations/0002_order_management.sql");
+const LEDGER: &str = include_str!("../../../db/migrations/0001_schema_migrations.sql");
+
+#[derive(Clone)]
+pub struct Oms {
+    pool: PgPool,
+}
+
+fn now_ms() -> Result<i64, OmsError> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| OmsError::CorruptHistory)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| OmsError::CorruptHistory)
+}
+
+impl Oms {
+    pub async fn connect(url: &str) -> Result<Self, OmsError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(url)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    /// Open the store, migrate and rebuild snapshots before serving requests.
+    pub async fn open(url: &str) -> Result<Self, OmsError> {
+        let oms = Self::connect(url).await?;
+        oms.migrate().await?;
+        oms.recover().await?;
+        Ok(oms)
+    }
+
+    /// Apply the repository migrations before accepting requests.
+    pub async fn migrate(&self) -> Result<(), OmsError> {
+        let mut tx = self.pool.begin().await?;
+        // Serialize migration initialization even on a fresh database.
+        sqlx::query("SELECT pg_advisory_xact_lock(71620451001)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(LEDGER).execute(&mut *tx).await?;
+        sqlx::query("LOCK TABLE qe_schema_migrations IN EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        for (version, sql) in [
+            ("0001_schema_migrations", ""),
+            ("0002_order_management", MIGRATION),
+        ] {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM qe_schema_migrations WHERE version=$1)",
+            )
+            .bind(version)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exists {
+                if !sql.is_empty() {
+                    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                }
+                sqlx::query("INSERT INTO qe_schema_migrations(version) VALUES ($1)")
+                    .bind(version)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn submit(&self, request: SubmitOrder) -> Result<Order, OmsError> {
+        request.validate()?;
+        let id = Uuid::new_v4();
+        let at = now_ms()?;
+        let state = Order::initial(id, request.clone(), at)?;
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query("INSERT INTO oms_orders(order_id,client_order_id,venue,original_request,version,state) VALUES($1,$2,$3,$4,1,$5) ON CONFLICT (client_order_id) DO NOTHING")
+            .bind(id).bind(&request.client_order_id).bind(&request.venue).bind(Json(&request)).bind(Json(&state))
+            .execute(&mut *tx).await?.rows_affected();
+        if inserted == 0 {
+            let row = sqlx::query(
+                "SELECT original_request,state FROM oms_orders WHERE client_order_id=$1",
+            )
+            .bind(&request.client_order_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let original: Json<SubmitOrder> = row.try_get("original_request")?;
+            if original.0 != request {
+                return Err(OmsError::Conflict);
+            }
+            let existing: Json<Order> = row.try_get("state")?;
+            tx.commit().await?;
+            return Ok(existing.0);
+        }
+        let event = RecordedEvent {
+            id: Uuid::new_v4(),
+            order_id: id,
+            version: 1,
+            occurred_at_ms: at,
+            event: Event::Submitted { request },
+        };
+        append(&mut tx, &event).await?;
+        tx.commit().await?;
+        Ok(state)
+    }
+
+    pub async fn get(&self, id: Uuid) -> Result<Order, OmsError> {
+        let state: Option<Json<Order>> =
+            sqlx::query_scalar("SELECT state FROM oms_orders WHERE order_id=$1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        state.map(|s| s.0).ok_or(OmsError::NotFound)
+    }
+
+    /// Keyset pagination by UUID. Ordering is stable, not chronological.
+    pub async fn list(&self, after: Option<Uuid>, limit: i64) -> Result<Vec<Order>, OmsError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(OmsError::Validation("limit must be 1–1000".into()));
+        }
+        let states: Vec<Json<Order>> = sqlx::query_scalar("SELECT state FROM oms_orders WHERE ($1::uuid IS NULL OR order_id > $1) ORDER BY order_id LIMIT $2")
+            .bind(after).bind(limit).fetch_all(&self.pool).await?;
+        Ok(states.into_iter().map(|s| s.0).collect())
+    }
+
+    /// Return nonterminal orders for venue reconciliation after a restart.
+    /// Pagination follows the same UUID ordering as list.
+    pub async fn reconciliation_candidates(
+        &self,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Order>, OmsError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(OmsError::Validation("limit must be 1–1000".into()));
+        }
+        let states: Vec<Json<Order>> = sqlx::query_scalar(
+            "SELECT state FROM oms_orders WHERE ($1::uuid IS NULL OR order_id > $1) \
+             AND state->>'status' IN ('pending_new','new','partially_filled','pending_cancel') \
+             ORDER BY order_id LIMIT $2",
+        )
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(states.into_iter().map(|s| s.0).collect())
+    }
+
+    pub async fn history(&self, id: Uuid) -> Result<Vec<RecordedEvent>, OmsError> {
+        let mut tx = self.pool.begin().await?;
+        lock(&mut tx, id).await?;
+        let events = history(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(events)
+    }
+
+    pub async fn cancel(&self, id: Uuid, key: &str) -> Result<Order, OmsError> {
+        identifier(key)?;
+        self.apply(id, &format!("cancel:{key}"), Event::CancelRequested)
+            .await
+    }
+
+    /// Local limit amendments only. Venue-confirmed amendments need a separate adapter.
+    pub async fn amend(
+        &self,
+        id: Uuid,
+        key: &str,
+        quantity: i64,
+        price: Option<i64>,
+    ) -> Result<Order, OmsError> {
+        identifier(key)?;
+        self.apply(
+            id,
+            &format!("amend:{key}"),
+            Event::Amended { quantity, price },
+        )
+        .await
+    }
+
+    /// Apply a normalized execution report. The report ID is stable per order.
+    pub async fn report(&self, id: Uuid, report_id: &str, event: Event) -> Result<Order, OmsError> {
+        identifier(report_id)?;
+        if matches!(
+            event,
+            Event::Submitted { .. } | Event::CancelRequested | Event::Amended { .. }
+        ) {
+            return Err(OmsError::Validation(
+                "event is not an execution report".into(),
+            ));
+        }
+        self.apply(id, &format!("report:{report_id}"), event).await
+    }
+
+    async fn apply(&self, id: Uuid, key: &str, event: Event) -> Result<Order, OmsError> {
+        let payload = serde_json::to_value(&event)?;
+        let mut tx = self.pool.begin().await?;
+        let mut state = lock(&mut tx, id).await?;
+        let receipt: Option<Json<Value>> = sqlx::query_scalar(
+            "SELECT payload FROM oms_receipts WHERE order_id=$1 AND receipt_key=$2",
+        )
+        .bind(id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = receipt {
+            if previous.0 != payload {
+                return Err(OmsError::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(state);
+        }
+        let mut duplicate_fill = false;
+        if let Event::Fill { fill_id, .. } = &event {
+            identifier(fill_id)?;
+            let prior: Option<Json<Event>> = sqlx::query_scalar(
+                "SELECT payload FROM oms_order_events WHERE order_id=$1 AND fill_id=$2",
+            )
+            .bind(id)
+            .bind(fill_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(prior) = prior {
+                if prior.0 != event {
+                    return Err(OmsError::Conflict);
+                }
+                duplicate_fill = true;
+            }
+        }
+        if !duplicate_fill {
+            let at = now_ms()?.max(state.updated_at_ms);
+            if state.apply(&event, at)? {
+                if let Event::Fill { fill_id, .. } = &event {
+                    let inserted = sqlx::query("INSERT INTO oms_fills(venue,instrument,fill_id,order_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                        .bind(&state.request.venue).bind(&state.request.instrument).bind(fill_id).bind(id)
+                        .execute(&mut *tx).await?.rows_affected();
+                    if inserted == 0 {
+                        return Err(OmsError::Conflict);
+                    }
+                }
+                let recorded = RecordedEvent {
+                    id: Uuid::new_v4(),
+                    order_id: id,
+                    version: state.version,
+                    occurred_at_ms: at,
+                    event,
+                };
+                append(&mut tx, &recorded).await?;
+                save(&mut tx, &state).await?;
+            }
+        }
+        sqlx::query("INSERT INTO oms_receipts(order_id,receipt_key,payload) VALUES($1,$2,$3)")
+            .bind(id)
+            .bind(key)
+            .bind(Json(payload))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(state)
+    }
+
+    /// Replay immutable history under a row lock, repairing derived snapshots.
+    pub async fn recover(&self) -> Result<usize, OmsError> {
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT order_id FROM oms_orders ORDER BY order_id")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut count = 0;
+        for id in ids {
+            let mut tx = self.pool.begin().await?;
+            // Lock without decoding the snapshot so even an unreadable snapshot
+            // can be rebuilt from the authoritative event history.
+            sqlx::query("SELECT order_id FROM oms_orders WHERE order_id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            let events = history(&mut tx, id).await?;
+            let rebuilt = replay(id, &events)?;
+            save(&mut tx, &rebuilt).await?;
+            tx.commit().await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+fn replay(id: Uuid, events: &[RecordedEvent]) -> Result<Order, OmsError> {
+    let Some(first) = events.first() else {
+        return Err(OmsError::CorruptHistory);
+    };
+    let Event::Submitted { request } = &first.event else {
+        return Err(OmsError::CorruptHistory);
+    };
+    if first.version != 1 || first.order_id != id {
+        return Err(OmsError::CorruptHistory);
+    }
+    let mut state = Order::initial(id, request.clone(), first.occurred_at_ms)
+        .map_err(|_| OmsError::CorruptHistory)?;
+    for event in &events[1..] {
+        if event.order_id != id
+            || event.version != state.version + 1
+            || event.occurred_at_ms < state.updated_at_ms
+        {
+            return Err(OmsError::CorruptHistory);
+        }
+        if !state
+            .apply(&event.event, event.occurred_at_ms)
+            .map_err(|_| OmsError::CorruptHistory)?
+        {
+            return Err(OmsError::CorruptHistory);
+        }
+    }
+    Ok(state)
+}
+
+async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Order, OmsError> {
+    let state: Option<Json<Order>> =
+        sqlx::query_scalar("SELECT state FROM oms_orders WHERE order_id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    state.map(|s| s.0).ok_or(OmsError::NotFound)
+}
+
+async fn save(tx: &mut Transaction<'_, Postgres>, state: &Order) -> Result<(), OmsError> {
+    sqlx::query("UPDATE oms_orders SET version=$2,state=$3,exchange_order_id=$4 WHERE order_id=$1")
+        .bind(state.id)
+        .bind(state.version)
+        .bind(Json(state))
+        .bind(&state.exchange_order_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn append(tx: &mut Transaction<'_, Postgres>, event: &RecordedEvent) -> Result<(), OmsError> {
+    let fill_id = match &event.event {
+        Event::Fill { fill_id, .. } => Some(fill_id),
+        _ => None,
+    };
+    sqlx::query("INSERT INTO oms_order_events(order_id,version,event_id,occurred_at_ms,payload,fill_id) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(event.order_id).bind(event.version).bind(event.id).bind(event.occurred_at_ms)
+        .bind(Json(&event.event)).bind(fill_id).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn history(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Vec<RecordedEvent>, OmsError> {
+    let rows = sqlx::query("SELECT event_id,version,occurred_at_ms,payload FROM oms_order_events WHERE order_id=$1 ORDER BY version")
+        .bind(id).fetch_all(&mut **tx).await?;
+    rows.into_iter()
+        .map(|row| {
+            let event: Json<Event> = row.try_get("payload")?;
+            Ok(RecordedEvent {
+                id: row.try_get("event_id")?,
+                order_id: id,
+                version: row.try_get("version")?,
+                occurred_at_ms: row.try_get("occurred_at_ms")?,
+                event: event.0,
+            })
+        })
+        .collect()
+}

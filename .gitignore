@@ -1,0 +1,26 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Rust / C++ build output
+/target/
+/build/
+**/build/
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.egg-info/
+
+# Frontend dependencies and output
+node_modules/
+.next/
+out/
+
+# Editors and operating system
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,18 @@
+[package]
+name = "qe-order-book"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qe-market-data = { path = "../qe-market-data" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+
+[[bench]]
+name = "book"
+harness = false
