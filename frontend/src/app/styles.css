@@ -20,6 +20,16 @@ nav { display: grid; gap: 6px; }
 h1 { margin: 0; font-size: 27px; font-weight: 500; letter-spacing: -.04em; }
 .subtitle { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
 .status-card { max-width: 720px; padding: 22px 24px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.auth-card { max-width: 720px; margin-bottom: 16px; padding: 22px 24px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.auth-form { display: grid; gap: 14px; max-width: 400px; margin-top: 22px; }
+.auth-form label { display: grid; gap: 7px; color: #aab6bb; font-size: 12px; }
+.auth-form input { width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: #0c1013; color: var(--text); font: inherit; }
+.auth-actions, .auth-session { display: flex; align-items: center; gap: 10px; }
+.auth-session { justify-content: space-between; margin-top: 22px; color: #b5c0c5; font-size: 12px; }
+.auth-button { min-height: 36px; padding: 0 12px; border: 1px solid #29483b; border-radius: 5px; background: #173126; color: var(--green); cursor: pointer; font: 11px ui-monospace, monospace; }
+.auth-button.secondary { border-color: var(--line); background: transparent; color: #aab6bb; }
+.auth-button:disabled { cursor: wait; opacity: .6; }
+.auth-notice { margin: 16px 0 0; color: #b5c0c5; font-size: 12px; line-height: 1.5; }
 .card-title { display: flex; justify-content: space-between; align-items: flex-start; }
 h2 { margin: 0; font-size: 16px; font-weight: 500; }
 .status-badge { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 4px; color: #a4afb5; font: 10px ui-monospace, monospace; }

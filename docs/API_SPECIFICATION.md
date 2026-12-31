@@ -42,7 +42,7 @@ All events use the envelope. Business IDs such as `order_id` and `fill_id` do no
 
 ## API boundary
 
-Expose a versioned Rust API for operator/client commands and read models. The foundation server currently exposes only `GET /health`; business API paths remain undecided. Authenticate callers, validate mode and limits, and route order requests through deterministic risk controls. Dashboard code must not connect directly to exchanges or hold exchange credentials.
+Expose a versioned Rust API for operator/client commands and read models. The service exposes health, readiness and OMS routes described below. Authenticate callers, validate mode and limits, and route order requests through deterministic risk controls. Dashboard code must not connect directly to exchanges or hold exchange credentials.
 
 ## Market data wire format
 
@@ -58,4 +58,23 @@ The C++ MatchingEngine accepts OrderRequest and returns SubmitResult. cancel ret
 
 ## Phase 5 OMS
 
-Typed order operations and unbound HTTP handlers are described in [Order management](ORDER_MANAGEMENT.md). Authenticated HTTP access remains incomplete. No OMS listener is mounted in the foundation service.
+Typed order operations and HTTP handlers are described in [Order management](ORDER_MANAGEMENT.md). OMS routes are mounted after PostgreSQL initialization and recovery and require a Supabase Auth access token. The API enforces per-user order ownership.
+
+## Service routes
+
+- GET /health reports process liveness.
+- GET /ready reports readiness after startup and checks database availability.
+- POST /orders submits an order.
+- GET /orders and GET /orders/{id} list and retrieve orders.
+- DELETE /orders/{id} requests cancellation. An optional JSON key identifies a new cancellation attempt.
+- GET /orders/{id}/events retrieves history.
+
+The existing POST /orders/{id}/cancel, POST /orders/{id}/amend and GET /orders/{id}/history routes remain available. Cancellation requires an accepted order. A simulated acknowledgement is supplied separately in the service integration test.
+
+## Readiness and shutdown
+
+The service starts listening only after OMS initialization and recovery. GET /ready checks current database availability. GET /health reports process liveness. Graceful shutdown drains HTTP requests and closes the database pool.
+
+## OMS reconciliation interface
+
+The typed OMS `reconcile` operation queries a `VenueAdapter` and returns Resolved, Unresolved or Busy. It is a library interface. No public reconciliation HTTP endpoint is exposed. See [Venue reconciliation](VENUE_RECONCILIATION.md).

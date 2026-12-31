@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+qe-oms = { path = "../qe-oms" }
+url.workspace = true
 axum.workspace = true
 serde.workspace = true
 tokio.workspace = true
@@ -12,7 +14,13 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
+reqwest.workspace = true
+tower-http = { version = "0.6", features = ["cors"] }
+serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json"] }
+reqwest.workspace = true
+
 tower = { version = "0.5", features = ["util"] }

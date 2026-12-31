@@ -50,9 +50,20 @@ pub struct Order {
     /// Unfilled quantity, including after cancellation or expiry.
     pub remaining_quantity: i64,
     pub status: Status,
+    #[serde(default)]
+    pub reconciliation_issue: Option<ReconciliationIssue>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub version: i64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationIssue {
+    VenueUnavailable,
+    UnknownVenueState,
+    InconsistentVenueReport,
+    CancellationUnconfirmed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -80,6 +91,10 @@ pub enum Event {
         quantity: i64,
         price: Option<i64>,
     },
+    ReconciliationFlagged {
+        issue: ReconciliationIssue,
+    },
+    ReconciliationResolved,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -146,6 +161,7 @@ impl Order {
             exchange_order_id: None,
             filled_quantity: 0,
             status: Status::PendingNew,
+            reconciliation_issue: None,
             created_at_ms: at,
             updated_at_ms: at,
             version: 1,
@@ -191,7 +207,9 @@ impl Order {
                 _ => return Err(invalid()),
             },
             Event::CancelConfirmed => match self.status {
-                Status::PendingCancel => self.status = Status::Canceled,
+                Status::New | Status::PartiallyFilled | Status::PendingCancel => {
+                    self.status = Status::Canceled
+                }
                 Status::Filled | Status::Canceled => return Ok(false),
                 _ => return Err(invalid()),
             },
@@ -230,7 +248,10 @@ impl Order {
                 identifier(fill_id)?;
                 if !matches!(
                     self.status,
-                    Status::New | Status::PartiallyFilled | Status::PendingCancel
+                    Status::New
+                        | Status::PartiallyFilled
+                        | Status::PendingCancel
+                        | Status::Canceled
                 ) {
                     return Err(invalid());
                 }
@@ -250,9 +271,21 @@ impl Order {
                 self.remaining_quantity -= *quantity;
                 if self.remaining_quantity == 0 {
                     self.status = Status::Filled;
-                } else if self.status != Status::PendingCancel {
+                } else if !matches!(self.status, Status::PendingCancel | Status::Canceled) {
                     self.status = Status::PartiallyFilled;
                 }
+            }
+            Event::ReconciliationFlagged { issue } => {
+                if self.reconciliation_issue == Some(*issue) {
+                    return Ok(false);
+                }
+                self.reconciliation_issue = Some(*issue);
+            }
+            Event::ReconciliationResolved => {
+                if self.reconciliation_issue.is_none() {
+                    return Ok(false);
+                }
+                self.reconciliation_issue = None;
             }
             Event::Amended { quantity, price } => {
                 if self.exchange_order_id.is_some()

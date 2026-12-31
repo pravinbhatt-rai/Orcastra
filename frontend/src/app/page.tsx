@@ -1,4 +1,5 @@
 import ServiceStatus from "@/components/service-status";
+import AuthPanel from "@/components/auth-panel";
 
 const navigation = ["Overview", "Orders", "Market data", "Risk", "Replay"];
 
@@ -19,6 +20,7 @@ export default function Home() {
       <section className="content">
         <header className="topbar"><span>CONTROL PLANE</span><span className="mode-pill">SIMULATION MODE</span></header>
         <div className="page-heading"><div><p className="eyebrow">SYSTEM OVERVIEW</p><h1>Service status</h1><p className="subtitle">Foundation services and configured runtime state.</p></div></div>
+        <AuthPanel />
         <ServiceStatus />
         <footer>Live trading is unavailable in this foundation build.</footer>
       </section>

@@ -4,7 +4,7 @@ use crate::{
     Oms,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,34 +16,70 @@ use uuid::Uuid;
 
 /// Returns handlers only. No listener or standalone HTTP service is started.
 pub fn order_routes(oms: Oms) -> Router {
+    routes(oms, false)
+}
+
+/// Returns handlers that require a verified user ID in request extensions.
+pub fn authenticated_order_routes(oms: Oms) -> Router {
+    routes(oms, true)
+}
+
+#[derive(Clone)]
+struct OrderRouteState {
+    oms: Oms,
+    authentication_required: bool,
+}
+
+fn routes(oms: Oms, authentication_required: bool) -> Router {
     Router::new()
         .route("/orders", post(submit).get(list))
-        .route("/orders/{id}", get(order))
+        .route("/orders/{id}", get(order).delete(delete_order))
         .route("/orders/{id}/cancel", post(cancel))
         .route("/orders/{id}/amend", post(amend))
         .route("/orders/{id}/history", get(history))
-        .with_state(oms)
+        .route("/orders/{id}/events", get(history))
+        .with_state(OrderRouteState {
+            oms,
+            authentication_required,
+        })
 }
 
-struct ApiError(OmsError);
+enum ApiError {
+    Order(OmsError),
+    Unauthenticated,
+}
 
 impl From<OmsError> for ApiError {
     fn from(error: OmsError) -> Self {
-        Self(error)
+        Self::Order(error)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match &self.0 {
-            OmsError::Validation(_) => (StatusCode::BAD_REQUEST, "invalid request"),
-            OmsError::NotFound => (StatusCode::NOT_FOUND, "order not found"),
-            OmsError::Conflict | OmsError::Transition(_) => {
-                (StatusCode::CONFLICT, "order conflict")
-            }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "order processing failed"),
+        let (status, message) = match self {
+            Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "authentication required"),
+            Self::Order(error) => match &error {
+                OmsError::Validation(_) => (StatusCode::BAD_REQUEST, "invalid request"),
+                OmsError::NotFound => (StatusCode::NOT_FOUND, "order not found"),
+                OmsError::Conflict | OmsError::Transition(_) => {
+                    (StatusCode::CONFLICT, "order conflict")
+                }
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "order processing failed"),
+            },
         };
         (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+
+fn user_id(
+    authentication_required: bool,
+    user: Option<Extension<Uuid>>,
+) -> Result<Option<Uuid>, ApiError> {
+    match user {
+        Some(Extension(user_id)) => Ok(Some(user_id)),
+        None if authentication_required => Err(ApiError::Unauthenticated),
+        None => Ok(None),
     }
 }
 
@@ -69,47 +105,114 @@ struct Amend {
 }
 
 async fn submit(
-    State(oms): State<Oms>,
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
     Json(request): Json<SubmitOrder>,
 ) -> Result<Json<Order>, ApiError> {
-    Ok(Json(oms.submit(request).await?))
+    let user_id = user_id(state.authentication_required, user)?;
+    let order = match user_id {
+        Some(user_id) => state.oms.submit_for_user(request, user_id).await?,
+        None => state.oms.submit(request).await?,
+    };
+    Ok(Json(order))
 }
 
-async fn order(State(oms): State<Oms>, Path(id): Path<Uuid>) -> Result<Json<Order>, ApiError> {
-    Ok(Json(oms.get(id).await?))
+async fn order(
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Order>, ApiError> {
+    let user_id = user_id(state.authentication_required, user)?;
+    let order = match user_id {
+        Some(user_id) => state.oms.get_for_user(user_id, id).await?,
+        None => state.oms.get(id).await?,
+    };
+    Ok(Json(order))
 }
 
 async fn list(
-    State(oms): State<Oms>,
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
     Query(page): Query<Page>,
 ) -> Result<Json<Vec<Order>>, ApiError> {
-    Ok(Json(oms.list(page.after, page.limit.unwrap_or(100)).await?))
+    let user_id = user_id(state.authentication_required, user)?;
+    let limit = page.limit.unwrap_or(100);
+    let orders = match user_id {
+        Some(user_id) => state.oms.list_for_user(user_id, page.after, limit).await?,
+        None => state.oms.list(page.after, limit).await?,
+    };
+    Ok(Json(orders))
 }
 
 async fn cancel(
-    State(oms): State<Oms>,
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
     Path(id): Path<Uuid>,
     Json(request): Json<Cancel>,
 ) -> Result<Json<Order>, ApiError> {
     identifier(&request.key)?;
-    Ok(Json(oms.cancel(id, &request.key).await?))
+    let user_id = user_id(state.authentication_required, user)?;
+    let order = match user_id {
+        Some(user_id) => state.oms.cancel_for_user(user_id, id, &request.key).await?,
+        None => state.oms.cancel(id, &request.key).await?,
+    };
+    Ok(Json(order))
+}
+
+// DELETE is idempotent by default. An explicit key permits a new cancel
+// attempt after a previous cancellation was rejected.
+async fn delete_order(
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
+    Path(id): Path<Uuid>,
+    request: Option<Json<Cancel>>,
+) -> Result<Json<Order>, ApiError> {
+    let key = request
+        .map(|Json(cancel)| cancel.key)
+        .unwrap_or_else(|| "delete".into());
+    identifier(&key)?;
+    let user_id = user_id(state.authentication_required, user)?;
+    let order = match user_id {
+        Some(user_id) => state.oms.cancel_for_user(user_id, id, &key).await?,
+        None => state.oms.cancel(id, &key).await?,
+    };
+    Ok(Json(order))
 }
 
 async fn amend(
-    State(oms): State<Oms>,
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
     Path(id): Path<Uuid>,
     Json(request): Json<Amend>,
 ) -> Result<Json<Order>, ApiError> {
     identifier(&request.key)?;
-    Ok(Json(
-        oms.amend(id, &request.key, request.quantity, request.price)
-            .await?,
-    ))
+    let user_id = user_id(state.authentication_required, user)?;
+    let order = match user_id {
+        Some(user_id) => {
+            state
+                .oms
+                .amend_for_user(user_id, id, &request.key, request.quantity, request.price)
+                .await?
+        }
+        None => {
+            state
+                .oms
+                .amend(id, &request.key, request.quantity, request.price)
+                .await?
+        }
+    };
+    Ok(Json(order))
 }
 
 async fn history(
-    State(oms): State<Oms>,
+    State(state): State<OrderRouteState>,
+    user: Option<Extension<Uuid>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<RecordedEvent>>, ApiError> {
-    Ok(Json(oms.history(id).await?))
+    let user_id = user_id(state.authentication_required, user)?;
+    let events = match user_id {
+        Some(user_id) => state.oms.history_for_user(user_id, id).await?,
+        None => state.oms.history(id).await?,
+    };
+    Ok(Json(events))
 }

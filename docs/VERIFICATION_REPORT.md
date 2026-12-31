@@ -82,3 +82,152 @@ Phases 0–4 passed their prerequisite checks. Final Rust formatting, Clippy and
 CMake Release build and CTest passed 4/4. Python tests passed 5/5. Frontend lint and build passed. Compose validation and PostgreSQL health passed using port 15432. Migration 0002 was applied to the development database and the migration ledger verified.
 
 The HTTP handlers remain unbound and authenticated access is incomplete. The Phase 5 acceptance gate remains open.
+
+## Phase 6 prerequisite check
+
+Rust formatting, Clippy and workspace tests passed. CMake Release and CTest passed 4/4. Python passed 5/5, and frontend lint/build passed. PostgreSQL was healthy on port 15432 and both migrations were present. The dedicated OMS PostgreSQL integration test passed.
+
+The Phase 5 authenticated HTTP acceptance criterion remains incomplete. Phase 6 implementation has not started.
+
+## Phase 5 service integration — Step 1
+
+The actual qe-service binary now initializes PostgreSQL, applies migrations and rebuilds OMS snapshots before binding its listener. Readiness checks database availability. The existing OMS routes are mounted with DELETE and events aliases.
+
+| Command | Exit | Outcome |
+|---|---:|---|
+| cargo fmt --all -- --check | 0 | Passed |
+| cargo clippy --workspace --all-targets --all-features -- -D warnings | 0 | Passed |
+| cargo test --workspace | 0 | 35 passed, 3 ignored |
+| cargo test -p qe-oms --test postgres -- --ignored | 0 | 2 passed on disposable PostgreSQL |
+| cargo test -p qe-service --test application -- --ignored | 0 | 1 passed on disposable PostgreSQL |
+
+The actual-process test covers health, readiness, submission, retrieval, listing, history and cancellation. It supplies a simulated acknowledgement through the OMS interface, stops the process, damages the derived snapshot, and verifies that restart reconstructs the order and its three events. The ordinary workspace suite also checks that an unavailable database prevents the service from binding.
+
+The initial full test run failed because an existing configuration test expected lowercase postgres in the error message. The message was corrected and the suite rerun successfully. Integration testing also exposed an existing QE_MODE parsing error, which was corrected.
+
+Authenticated access and venue reconciliation remain incomplete. Supabase connectivity was not tested. Phase 6 has not started.
+
+## Phase 5 startup and recovery verification
+
+The service now counts nonterminal orders after replay, before binding the listener. The count is a startup snapshot for operations. Venue reconciliation remains unimplemented. Graceful shutdown closes the OMS connection pool after the HTTP server drains.
+
+| Command | Exit | Result |
+|---|---:|---|
+| cargo fmt --all -- --check | 0 | Passed |
+| cargo clippy --workspace --all-targets --all-features -- -D warnings | 0 | Passed |
+| cargo test --workspace | 0 | 35 passed, 4 ignored |
+| cargo test -p qe-oms --test postgres -- --ignored | 0 | 2 passed |
+| cargo test -p qe-service --test application -- --ignored | 0 | 2 passed |
+| cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release | 0 | Passed |
+| cmake --build build/cpp --parallel | 0 | Passed |
+| ctest --test-dir build/cpp --output-on-failure | 0 | 4 passed |
+| uv run pytest -q | 0 | 5 passed |
+| npm run lint and npm run build in frontend | 0 | Passed |
+| QE_POSTGRES_PORT=15432 docker compose config --quiet | 0 | Passed |
+
+The ordinary workspace suite checks unavailable-database startup. The disposable PostgreSQL service tests cover migration rollback, failed recovery before binding, and repeated actual-process restarts after submission, partial fill and cancellation. Migration failure testing requires a disposable PostgreSQL server with database creation permission. No Supabase connection was tested.
+
+Authentication and account authorization were not implemented or verified in this step. Phase 5 remains IN_PROGRESS. Phase 6 has not begun.
+
+The Phase 5 authentication, authorization and related security-test requirements remain outstanding. No security verification is claimed.
+
+## Phase 5 venue reconciliation and final verification
+
+Verdict: PARTIALLY VERIFIED. Phase 5 remains IN_PROGRESS.
+
+The actual service mounts OMS after PostgreSQL migration and recovery. The prior service integration and startup-failure tests passed again. Authentication and account authorization remain incomplete and were not tested in this run.
+
+The new typed venue boundary queries by stable client order ID. Reconciliation never calls submit or cancel. It records unresolved issues and validates the complete observed fill set against durable history before applying new fills. Late fills are retained after cancellation. PostgreSQL coordination prevents simultaneous reconciliation of the same order. The fake venue is test-only.
+
+Supabase was not configured for a dedicated test connection. No remote database connection or order submission was attempted. Local PostgreSQL results do not establish Supabase compatibility.
+
+| Command | Exit | Result |
+|---|---:|---|
+| cargo fmt --all -- --check | 0 | Passed |
+| cargo clippy --workspace --all-targets --all-features -- -D warnings | 0 | Passed |
+| cargo test --workspace | 0 | 35 passed, 6 ignored |
+| cargo test -p qe-oms --test postgres -- --ignored | 0 | 2 passed |
+| cargo test -p qe-oms --test reconciliation -- --ignored | 0 | 2 passed |
+| cargo test -p qe-service --test application -- --ignored | 0 | 2 passed |
+| cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release | 0 | Passed |
+| cmake --build build/cpp --parallel | 0 | Passed |
+| ctest --test-dir build/cpp --output-on-failure | 0 | 4 passed |
+| uv run pytest -q | 0 | 5 passed |
+| npm ci, npm run lint, npm run build in frontend | 0 | Passed |
+| QE_POSTGRES_PORT=15432 docker compose config --quiet | 0 | Passed |
+
+The six ignored workspace tests were run separately against disposable local PostgreSQL. No tests failed in the final run.
+
+### Acceptance checklist
+
+| Requirement | Status |
+|---|---|
+| OMS mounted and actual HTTP routes | VERIFIED |
+| Authentication | BLOCKED |
+| Account authorization | BLOCKED |
+| Lifecycle and duplicate submission/fill handling | VERIFIED for tested local cases |
+| PostgreSQL persistence and immutable history | VERIFIED locally |
+| Restart recovery and readiness gating | VERIFIED locally |
+| Uncertain outcomes and idempotent reconciliation | VERIFIED with simulated venue |
+| No blind resubmission | VERIFIED in reconciliation tests |
+| Phases 0–4 regression | VERIFIED for executed suites |
+| Required local integration tests | VERIFIED |
+| Supabase connectivity | BLOCKED |
+| Real venue connectivity | NOT_STARTED |
+| Documentation | UPDATED for implemented scope |
+
+Phase 6 has not started. Final acceptance remains open.
+
+## Phase 6 prerequisite recheck
+
+Rust formatting, Clippy and workspace tests passed. C++ CTest passed 4/4, Python passed 5/5, and frontend lint/build passed. Compose validation and local PostgreSQL health passed. The separately run OMS, reconciliation and actual-service PostgreSQL suites each passed 2/2.
+
+Phase 5 remains IN_PROGRESS with authentication and account authorization outstanding. Supabase remains unverified. The mandatory prerequisite is not satisfied, so Phase 6 has not started.
+
+## Phase 6 verification
+
+The user explicitly deferred the outstanding Phase 5 prerequisite gate.
+Local regression checks were rerun. Authentication and Supabase connectivity
+were not verified by this work.
+
+- `cargo fmt --all -- --check` passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` passed.
+- `cargo test --workspace` passed 39 tests, with 7 opt-in tests ignored.
+- Against a disposable local PostgreSQL database on port 15432,
+  `cargo test -p qe-oms --test postgres -- --ignored` passed 2 tests,
+  `cargo test -p qe-oms --test reconciliation -- --ignored` passed 2 tests,
+  `cargo test -p qe-service --test application -- --ignored` passed 2 tests,
+  and `cargo test -p qe-exchange-sim --test oms -- --ignored` passed 1 test.
+- The simulator integration test exercised real C++ matching, a PostgreSQL
+  OMS, out-of-order and duplicate acknowledgements, partial fill, cancellation,
+  event history and reopening the OMS.
+- `cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release`,
+  `cmake --build build/cpp --parallel` and
+  `ctest --test-dir build/cpp --output-on-failure` passed 4/4 CTest tests.
+- `uv run pytest` passed 5/5 tests.
+- `npm run lint` and `npm run build` in `frontend` passed.
+- `docker compose config --quiet` passed.
+
+Phase 6 is verified as a local simulation library within the assumptions in
+[Exchange simulator](EXCHANGE_SIMULATOR.md). Service orchestration and durable
+fee/slippage accounting remain unimplemented. Hosted CI was not run locally.
+
+## Phase 7 prerequisite recheck
+
+The mandatory gate remains open. Previous authentication and Supabase
+verification remain deferred and were not verified in this recheck. Phase 7
+implementation has not started.
+
+- `cargo fmt --all -- --check` initially failed on existing formatting in
+  `crates/qe-service/src/config.rs`. `cargo fmt --all` corrected formatting
+  and the check then passed.
+- Workspace Clippy and Rust tests passed.
+- CMake release build and CTest passed 4/4.
+- `uv run pytest` passed 5/5.
+- Frontend lint and production build passed.
+- `docker compose config --quiet` passed.
+- PostgreSQL integration tests passed against a disposable local database
+  on port 15432. OMS 2/2, reconciliation 2/2, service 2/2 and simulator 1/1.
+
+The earlier Phase 6 limitations concerning service orchestration and durable
+fee accounting remain open.

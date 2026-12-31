@@ -92,5 +92,36 @@ Phase 1 foundation rows marked VERIFIED cover only their stated foundations; the
 | Lifecycle and validation | VERIFIED | crates/qe-oms/src/model.rs | State machine tests | Venue-specific reconciliation |
 | Durable identity and idempotency | VERIFIED | crates/qe-oms/src/store.rs | PostgreSQL concurrent fill tests | None for local scope |
 | Immutable history and recovery | VERIFIED | db/migrations/0002_order_management.sql | Snapshot rebuild and immutable history tests | Operational retention |
-| HTTP request handlers | IMPLEMENTED | crates/qe-oms/src/http.rs | In-process request validation tests | Application integration |
-| Authenticated HTTP access | BLOCKED | None | No authenticated listener | Authentication integration required |
+| HTTP request handlers | IMPLEMENTED | crates/qe-oms/src/http.rs, crates/qe-service | Workspace tests; opt-in PostgreSQL restart test | Live Supabase deployment validation |
+| Authenticated HTTP access | IMPLEMENTED | crates/qe-service/src/auth.rs, crates/qe-oms/src/store.rs | Supabase Auth mock tests and per-user ownership integration test | Live Supabase token/database validation |
+
+Earlier independent verification found that the foundation service returned 404 for OMS routes and readiness. The current implementation mounts OMS routes behind Supabase Auth token verification. Live Supabase connectivity has not been independently verified. See [independent verification](PHASE_5_INDEPENDENT_VERIFICATION.md) for the earlier state.
+
+## Phase 5 service integration
+
+OMS is mounted in qe-service after database connection, migrations and replay. Actual process tests cover HTTP, restart, snapshot repair and unavailable database startup. Authenticated access is implemented; live Supabase validation and venue reconciliation remain incomplete.
+
+## Phase 5 startup and recovery
+
+Startup, migration failure handling, replay failure handling and repeated restart tests passed against disposable PostgreSQL. Startup records the number of unresolved orders. This is an operational count; live Supabase validation and venue reconciliation remain incomplete.
+
+## Phase 5 venue reconciliation
+
+The typed venue boundary and query-only reconciliation workflow are implemented and tested with a simulated adapter and disposable PostgreSQL. Unknown outcomes persist as unresolved issues. Real venue connectivity, authenticated account access and Supabase verification remain incomplete. See [Venue reconciliation](VENUE_RECONCILIATION.md).
+
+## Phase 5 final gate
+
+**IN_PROGRESS.** Local simulated reconciliation and PostgreSQL regression tests passed. Live Supabase verification and real venue integration remain outstanding. See [verification report](VERIFICATION_REPORT.md).
+
+## Phase 6 matrix
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Matching and execution simulation | IMPLEMENTED | `qe-exchange-sim` uses the C++ engine | Explicit caller integration into service |
+| Market depth, spread, volatility and impact | IMPLEMENTED | Scenario tests | Calibration against real venues |
+| Fees and slippage | IMPLEMENTED | Fill reports and scenario assertions | Durable cost ledger |
+| Faults and deterministic replay | IMPLEMENTED | Seeded scenario and failure tests | Durable simulator checkpoints |
+| OMS integration | VERIFIED locally | PostgreSQL integration test | Service orchestration |
+| Phase 5 prerequisite gate | DEFERRED | User explicitly waived the gate | Live Supabase deployment and reconciliation verification remain open |
+
+See [Exchange simulator](EXCHANGE_SIMULATOR.md) for assumptions and scope.

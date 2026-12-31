@@ -38,3 +38,25 @@
 
 - Added the OMS lifecycle, PostgreSQL event history, idempotency, recovery and unbound HTTP handlers.
 - Added PostgreSQL integration tests and a local migration and recovery command.
+
+## Phase 5 service integration
+
+- Mounted existing OMS handlers after PostgreSQL initialization and recovery.
+- Added readiness, DELETE cancellation and event-history aliases.
+- Added actual-process PostgreSQL integration and startup-failure tests.
+
+## Phase 5 recovery verification
+
+- Added startup reconciliation-candidate counting and database pool shutdown.
+- Added actual-process tests for migration and recovery failures and repeated restarts.
+
+## Phase 5 reconciliation
+
+- Added a typed venue boundary and durable unresolved reconciliation outcomes.
+- Added simulated-venue tests for late fills, duplicate reports, concurrency, restart and database failure.
+
+## Phase 6
+
+- Added a deterministic virtual-time exchange simulator using the C++ matching engine.
+- Added configurable liquidity, volatility, impact, fees, slippage and fault scenarios.
+- Added an OMS report bridge and opt-in PostgreSQL integration test.

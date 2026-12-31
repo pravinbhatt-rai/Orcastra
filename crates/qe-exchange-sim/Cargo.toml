@@ -1,0 +1,17 @@
+[package]
+name = "qe-exchange-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+qe-oms = { path = "../qe-oms" }
+uuid.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tokio.workspace = true

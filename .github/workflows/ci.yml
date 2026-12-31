@@ -26,6 +26,9 @@ jobs:
           docker compose up -d --wait postgres
           docker compose exec -T postgres createdb -U qe qe_oms_ci
           cargo test -p qe-oms --test postgres -- --ignored
+          cargo test -p qe-oms --test reconciliation -- --ignored
+          cargo test -p qe-service --test application -- --ignored
+          cargo test -p qe-exchange-sim --test oms -- --ignored
 
   cpp:
     runs-on: ubuntu-latest

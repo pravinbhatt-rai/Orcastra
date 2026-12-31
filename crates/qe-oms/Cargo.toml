@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,4 +16,5 @@ tokio.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json"] }
 
 [dev-dependencies]
+reqwest.workspace = true
 tower = { version = "0.5", features = ["util"] }

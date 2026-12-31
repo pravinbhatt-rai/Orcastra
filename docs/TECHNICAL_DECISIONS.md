@@ -48,3 +48,11 @@
 - Serialize order mutations with PostgreSQL row locks and commit history, receipts, fill identity and snapshots together.
 - Scope fill identity by venue and instrument. Preserve original submit requests for idempotency.
 - Rebuild derived snapshots from immutable history on startup. Keep uncertain external states for reconciliation.
+
+## Startup recovery
+
+The service replays OMS history and counts nonterminal orders before binding. It closes the database pool after HTTP shutdown. The count is a startup snapshot and does not resolve venue state.
+
+## Venue reconciliation
+
+Use stable client IDs for query-only reconciliation. Persist unresolved outcomes and record late fills as additional history. Coordinate concurrent workers with PostgreSQL transaction locks.

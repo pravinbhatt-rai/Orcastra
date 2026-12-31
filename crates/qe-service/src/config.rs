@@ -1,3 +1,4 @@
+use axum::http::HeaderValue;
 use serde::Deserialize;
 use std::{env, net::SocketAddr, path::Path};
 use thiserror::Error;
@@ -9,6 +10,10 @@ pub struct Config {
     pub log_level: String,
     pub mode: RuntimeMode,
     pub database_url: Option<String>,
+    pub supabase_db_url: Option<String>,
+    pub supabase_url: Option<String>,
+    pub supabase_publishable_key: Option<String>,
+    pub cors_origin: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -43,10 +48,31 @@ impl Config {
             config.log_level = value;
         }
         if let Ok(value) = env::var("QE_MODE") {
-            config.mode = toml::from_str(&format!("\"{value}\""))?;
+            config.mode = match value.as_str() {
+                "simulation" => RuntimeMode::Simulation,
+                "replay" => RuntimeMode::Replay,
+                "paper" => RuntimeMode::Paper,
+                _ => {
+                    return Err(ConfigError::Invalid(
+                        "QE_MODE must be simulation, replay, or paper".into(),
+                    ))
+                }
+            };
         }
         if let Ok(value) = env::var("QE_DATABASE_URL") {
             config.database_url = Some(value);
+        }
+        if let Ok(value) = env::var("SUPABASE_DB_URL") {
+            config.supabase_db_url = Some(value);
+        }
+        if let Ok(value) = env::var("SUPABASE_URL") {
+            config.supabase_url = Some(value);
+        }
+        if let Ok(value) = env::var("SUPABASE_PUBLISHABLE_KEY") {
+            config.supabase_publishable_key = Some(value);
+        }
+        if let Ok(value) = env::var("QE_CORS_ORIGIN") {
+            config.cors_origin = Some(value);
         }
 
         config.validate()?;
@@ -59,6 +85,49 @@ impl Config {
         Ok(config)
     }
 
+    pub fn database_url(&self) -> Result<&str, ConfigError> {
+        let value = self
+            .supabase_db_url
+            .as_deref()
+            .or(self.database_url.as_deref())
+            .ok_or_else(|| ConfigError::Invalid("database_url is required".into()))?;
+        let parsed = url::Url::parse(value).map_err(|_| {
+            ConfigError::Invalid("database_url must be a valid PostgreSQL URL".into())
+        })?;
+        if !matches!(parsed.scheme(), "postgres" | "postgresql")
+            || parsed.host_str().is_none()
+            || parsed.path().trim_matches('/').is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "database_url must use postgres or postgresql and include a host and database"
+                    .into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn supabase_auth(&self) -> Result<(&str, &str), ConfigError> {
+        let url = self.supabase_url.as_deref().ok_or_else(|| {
+            ConfigError::Invalid("SUPABASE_URL is required for API authentication".into())
+        })?;
+        let key = self.supabase_publishable_key.as_deref().ok_or_else(|| {
+            ConfigError::Invalid(
+                "SUPABASE_PUBLISHABLE_KEY is required for API authentication".into(),
+            )
+        })?;
+        Ok((url, key))
+    }
+
+    pub fn cors_origin(&self) -> Result<HeaderValue, ConfigError> {
+        let value = self
+            .cors_origin
+            .as_deref()
+            .ok_or_else(|| ConfigError::Invalid("QE_CORS_ORIGIN is required".into()))?;
+        value
+            .parse::<HeaderValue>()
+            .map_err(|_| ConfigError::Invalid("QE_CORS_ORIGIN must be a valid origin".into()))
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if !matches!(
             self.log_level.to_ascii_lowercase().as_str(),
@@ -68,15 +137,70 @@ impl Config {
                 "log_level must be trace, debug, info, warn, or error".into(),
             ));
         }
-        if let Some(database_url) = self.database_url.as_deref() {
-            if !(database_url.starts_with("postgres://")
-                || database_url.starts_with("postgresql://"))
+        if self.supabase_url.is_some() != self.supabase_publishable_key.is_some() {
+            return Err(ConfigError::Invalid(
+                "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be configured together".into(),
+            ));
+        }
+        if self
+            .supabase_publishable_key
+            .as_deref()
+            .is_some_and(|key| key.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "SUPABASE_PUBLISHABLE_KEY must not be empty".into(),
+            ));
+        }
+        if let Some(value) = &self.supabase_url {
+            let parsed = url::Url::parse(value).map_err(|_| {
+                ConfigError::Invalid("SUPABASE_URL must be a valid HTTP(S) URL".into())
+            })?;
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(host)) => host == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            let local_http = parsed.scheme() == "http" && loopback;
+            if (parsed.scheme() != "https" && !local_http)
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.path() != "/"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
             {
                 return Err(ConfigError::Invalid(
-                    "database_url must use the postgres or postgresql scheme".into(),
+                    "SUPABASE_URL must use HTTPS (HTTP is allowed only for localhost)".into(),
                 ));
             }
         }
+        if let Some(value) = &self.cors_origin {
+            let parsed = url::Url::parse(value).map_err(|_| {
+                ConfigError::Invalid("QE_CORS_ORIGIN must be a valid HTTP(S) origin".into())
+            })?;
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(host)) => host == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            let local_http = parsed.scheme() == "http" && loopback;
+            if (parsed.scheme() != "https" && !local_http)
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.path() != "/"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(ConfigError::Invalid(
+                    "QE_CORS_ORIGIN must be an HTTPS origin (HTTP is allowed only for localhost)"
+                        .into(),
+                ));
+            }
+        }
+        self.database_url()?;
         Ok(())
     }
 }
@@ -121,6 +245,27 @@ database_url = "postgres://qe:qe_dev_only@localhost/quant_execution_engine"
     }
 
     #[test]
+    fn requires_database_host_and_name() {
+        for invalid in [
+            VALID.replace(
+                "postgres://qe:qe_dev_only@localhost/quant_execution_engine",
+                "postgres://localhost",
+            ),
+            VALID.replace(
+                "postgres://qe:qe_dev_only@localhost/quant_execution_engine",
+                "postgres:///",
+            ),
+            VALID
+                .lines()
+                .filter(|line| !line.starts_with("database_url"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ] {
+            assert!(Config::from_toml(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_non_postgres_database_urls() {
         let invalid = VALID.replace(
             "postgres://qe:qe_dev_only@localhost/quant_execution_engine",
@@ -128,5 +273,43 @@ database_url = "postgres://qe:qe_dev_only@localhost/quant_execution_engine"
         );
         let error = Config::from_toml(&invalid).expect_err("database URL scheme must be checked");
         assert!(error.to_string().contains("postgres"));
+    }
+
+    #[test]
+    fn requires_supabase_url_and_publishable_key_together() {
+        let mut config = Config::from_toml(VALID).expect("valid base configuration");
+        config.supabase_url = Some("https://project.supabase.co".into());
+        assert!(config.validate().is_err());
+
+        config.supabase_publishable_key = Some("sb_publishable_test".into());
+        config
+            .validate()
+            .expect("complete Supabase Auth configuration");
+        assert_eq!(
+            config.supabase_auth().unwrap(),
+            ("https://project.supabase.co", "sb_publishable_test")
+        );
+    }
+
+    #[test]
+    fn rejects_insecure_non_local_supabase_urls() {
+        let mut config = Config::from_toml(VALID).expect("valid base configuration");
+        config.supabase_url = Some("http://project.supabase.co".into());
+        config.supabase_publishable_key = Some("sb_publishable_test".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn requires_cors_origin_to_be_an_exact_origin() {
+        let mut config = Config::from_toml(VALID).expect("valid base configuration");
+        config.cors_origin = Some("https://dashboard.example.com/path".into());
+        assert!(config.validate().is_err());
+
+        config.cors_origin = Some("https://dashboard.example.com".into());
+        config.validate().expect("valid HTTPS origin");
+        assert_eq!(
+            config.cors_origin().unwrap().to_str().unwrap(),
+            "https://dashboard.example.com"
+        );
     }
 }

@@ -67,6 +67,7 @@ async fn persistence_idempotency_concurrency_and_recovery() {
             oms.report(id, &format!("fill-report-{i}"), fill).await
         }));
     }
+
     for task in tasks {
         task.await.unwrap().unwrap();
     }
@@ -164,7 +165,7 @@ async fn persistence_idempotency_concurrency_and_recovery() {
     let final_race = oms.get(race.id).await.unwrap();
     match final_race.status {
         Status::Filled => assert!(fill_result.is_ok()),
-        Status::Canceled => assert!(matches!(fill_result, Err(OmsError::Transition(_)))),
+        Status::Canceled => panic!("a confirmed late fill must be retained"),
         other => panic!("unexpected race outcome: {other:?}"),
     }
     let pool = PgPool::connect(&url).await.unwrap();
@@ -304,4 +305,112 @@ async fn persistence_idempotency_concurrency_and_recovery() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL database in QE_OMS_TEST_DATABASE_URL"]
+async fn user_orders_are_isolated_and_client_ids_are_user_scoped() {
+    let url = std::env::var("QE_OMS_TEST_DATABASE_URL").expect("dedicated test database URL");
+    let oms = Oms::open(&url).await.unwrap();
+    let prefix = Uuid::new_v4().to_string();
+    let owner_a = Uuid::new_v4();
+    let owner_b = Uuid::new_v4();
+    let request = request(&prefix);
+
+    let first = oms.submit_for_user(request.clone(), owner_a).await.unwrap();
+    let repeated = oms.submit_for_user(request.clone(), owner_a).await.unwrap();
+    let second_owner_order = oms.submit_for_user(request, owner_b).await.unwrap();
+
+    assert_eq!(first.id, repeated.id);
+    assert_ne!(first.id, second_owner_order.id);
+    assert_eq!(oms.get_for_user(owner_a, first.id).await.unwrap(), first);
+    assert!(matches!(
+        oms.get_for_user(owner_a, second_owner_order.id).await,
+        Err(OmsError::NotFound)
+    ));
+    assert!(matches!(
+        oms.history_for_user(owner_a, second_owner_order.id).await,
+        Err(OmsError::NotFound)
+    ));
+    assert!(matches!(
+        oms.cancel_for_user(owner_a, second_owner_order.id, "cross-user")
+            .await,
+        Err(OmsError::NotFound)
+    ));
+    let owner_a_orders = oms.list_for_user(owner_a, None, 100).await.unwrap();
+    assert_eq!(owner_a_orders, vec![first]);
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL database in QE_OMS_TEST_DATABASE_URL"]
+async fn http_socket_and_restart() {
+    let url = std::env::var("QE_OMS_TEST_DATABASE_URL").unwrap();
+    let oms = Oms::open(&url).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = qe_oms::order_routes(oms.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let req = request(&Uuid::new_v4().to_string());
+    let response = client
+        .post(format!("http://{address}/orders"))
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let order: qe_oms::Order = response.json().await.unwrap();
+    assert_eq!(order.status, Status::PendingNew);
+    oms.report(
+        order.id,
+        "ack",
+        Event::Accepted {
+            exchange_order_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let canceled = client
+        .post(format!("http://{address}/orders/{}/cancel", order.id))
+        .json(&serde_json::json!({"key":"cancel-http"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(canceled.status().is_success());
+    assert_eq!(
+        canceled.json::<qe_oms::Order>().await.unwrap().status,
+        Status::PendingCancel
+    );
+    server.abort();
+    let restarted = Oms::open(&url).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, qe_oms::order_routes(restarted))
+            .await
+            .unwrap()
+    });
+    let retrieved: qe_oms::Order = client
+        .get(format!("http://{address}/orders/{}", order.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retrieved.status, Status::PendingCancel);
+    let history: Vec<qe_oms::RecordedEvent> = client
+        .get(format!("http://{address}/orders/{}/history", order.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 3);
+    server.abort();
 }

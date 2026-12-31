@@ -6,6 +6,10 @@ pub enum ServiceError {
     Config(#[from] crate::config::ConfigError),
     #[error("configuration error: {0}")]
     Configuration(String),
-    #[error("failed to bind service listener: {0}")]
+    #[error("OMS initialization failed: {0}")]
+    Oms(#[from] qe_oms::OmsError),
+    #[error("Supabase authentication initialization failed: {0}")]
+    Auth(#[from] crate::auth::AuthInitError),
+    #[error("HTTP listener failed: {0}")]
     Bind(#[from] std::io::Error),
 }

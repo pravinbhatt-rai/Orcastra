@@ -1,15 +1,21 @@
 use crate::model::{identifier, Event, OmsError, Order, RecordedEvent, SubmitOrder};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, types::Json, PgPool, Postgres, Row, Transaction};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 const MIGRATION: &str = include_str!("../../../db/migrations/0002_order_management.sql");
 const LEDGER: &str = include_str!("../../../db/migrations/0001_schema_migrations.sql");
+const OWNERSHIP: &str = include_str!("../../../db/migrations/0003_supabase_users.sql");
 
 #[derive(Clone)]
 pub struct Oms {
     pool: PgPool,
+    reconciliation_slots: Arc<Semaphore>,
 }
 
 fn now_ms() -> Result<i64, OmsError> {
@@ -23,9 +29,13 @@ impl Oms {
     pub async fn connect(url: &str) -> Result<Self, OmsError> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
+            .acquire_timeout(Duration::from_secs(5))
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            reconciliation_slots: Arc::new(Semaphore::new(4)),
+        })
     }
 
     /// Open the store, migrate and rebuild snapshots before serving requests.
@@ -50,6 +60,7 @@ impl Oms {
         for (version, sql) in [
             ("0001_schema_migrations", ""),
             ("0002_order_management", MIGRATION),
+            ("0003_supabase_users", OWNERSHIP),
         ] {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM qe_schema_migrations WHERE version=$1)",
@@ -72,21 +83,60 @@ impl Oms {
     }
 
     pub async fn submit(&self, request: SubmitOrder) -> Result<Order, OmsError> {
+        self.submit_for_owner(request, None).await
+    }
+
+    pub async fn submit_for_user(
+        &self,
+        request: SubmitOrder,
+        owner_id: Uuid,
+    ) -> Result<Order, OmsError> {
+        self.submit_for_owner(request, Some(owner_id)).await
+    }
+
+    async fn submit_for_owner(
+        &self,
+        request: SubmitOrder,
+        owner_id: Option<Uuid>,
+    ) -> Result<Order, OmsError> {
         request.validate()?;
         let id = Uuid::new_v4();
         let at = now_ms()?;
         let state = Order::initial(id, request.clone(), at)?;
         let mut tx = self.pool.begin().await?;
-        let inserted = sqlx::query("INSERT INTO oms_orders(order_id,client_order_id,venue,original_request,version,state) VALUES($1,$2,$3,$4,1,$5) ON CONFLICT (client_order_id) DO NOTHING")
-            .bind(id).bind(&request.client_order_id).bind(&request.venue).bind(Json(&request)).bind(Json(&state))
-            .execute(&mut *tx).await?.rows_affected();
-        if inserted == 0 {
-            let row = sqlx::query(
-                "SELECT original_request,state FROM oms_orders WHERE client_order_id=$1",
-            )
+        let query = if owner_id.is_some() {
+            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state) \
+             VALUES($1,$2,$3,$4,$5,1,$6) \
+             ON CONFLICT (owner_id,client_order_id) WHERE owner_id IS NOT NULL DO NOTHING"
+        } else {
+            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state) \
+             VALUES($1,$2,$3,$4,$5,1,$6) \
+             ON CONFLICT (client_order_id) WHERE owner_id IS NULL DO NOTHING"
+        };
+        let inserted = sqlx::query(query)
+            .bind(id)
+            .bind(owner_id)
             .bind(&request.client_order_id)
-            .fetch_one(&mut *tx)
-            .await?;
+            .bind(&request.venue)
+            .bind(Json(&request))
+            .bind(Json(&state))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if inserted == 0 {
+            let query = if owner_id.is_some() {
+                "SELECT original_request,state FROM oms_orders WHERE owner_id=$1 AND client_order_id=$2"
+            } else {
+                "SELECT original_request,state FROM oms_orders WHERE owner_id IS NULL AND client_order_id=$1"
+            };
+            let mut query = sqlx::query(query);
+            if let Some(owner_id) = owner_id {
+                query = query.bind(owner_id);
+            }
+            let row = query
+                .bind(&request.client_order_id)
+                .fetch_one(&mut *tx)
+                .await?;
             let original: Json<SubmitOrder> = row.try_get("original_request")?;
             if original.0 != request {
                 return Err(OmsError::Conflict);
@@ -107,9 +157,28 @@ impl Oms {
         Ok(state)
     }
 
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    pub async fn check_database(&self) -> Result<(), OmsError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn get(&self, id: Uuid) -> Result<Order, OmsError> {
         let state: Option<Json<Order>> =
             sqlx::query_scalar("SELECT state FROM oms_orders WHERE order_id=$1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        state.map(|s| s.0).ok_or(OmsError::NotFound)
+    }
+
+    pub async fn get_for_user(&self, owner_id: Uuid, id: Uuid) -> Result<Order, OmsError> {
+        let state: Option<Json<Order>> =
+            sqlx::query_scalar("SELECT state FROM oms_orders WHERE owner_id=$1 AND order_id=$2")
+                .bind(owner_id)
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -126,6 +195,27 @@ impl Oms {
         Ok(states.into_iter().map(|s| s.0).collect())
     }
 
+    pub async fn list_for_user(
+        &self,
+        owner_id: Uuid,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Order>, OmsError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(OmsError::Validation("limit must be 1–1000".into()));
+        }
+        let states: Vec<Json<Order>> = sqlx::query_scalar(
+            "SELECT state FROM oms_orders WHERE owner_id=$1 \
+             AND ($2::uuid IS NULL OR order_id > $2) ORDER BY order_id LIMIT $3",
+        )
+        .bind(owner_id)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(states.into_iter().map(|s| s.0).collect())
+    }
+
     /// Return nonterminal orders for venue reconciliation after a restart.
     /// Pagination follows the same UUID ordering as list.
     pub async fn reconciliation_candidates(
@@ -138,7 +228,8 @@ impl Oms {
         }
         let states: Vec<Json<Order>> = sqlx::query_scalar(
             "SELECT state FROM oms_orders WHERE ($1::uuid IS NULL OR order_id > $1) \
-             AND state->>'status' IN ('pending_new','new','partially_filled','pending_cancel') \
+             AND (state->>'status' IN ('pending_new','new','partially_filled','pending_cancel')
+                  OR state->>'reconciliation_issue' IS NOT NULL) \
              ORDER BY order_id LIMIT $2",
         )
         .bind(after)
@@ -154,6 +245,52 @@ impl Oms {
         let events = history(&mut tx, id).await?;
         tx.commit().await?;
         Ok(events)
+    }
+
+    pub async fn history_for_user(
+        &self,
+        owner_id: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<RecordedEvent>, OmsError> {
+        self.require_owner(owner_id, id).await?;
+        self.history(id).await
+    }
+
+    pub async fn cancel_for_user(
+        &self,
+        owner_id: Uuid,
+        id: Uuid,
+        key: &str,
+    ) -> Result<Order, OmsError> {
+        self.require_owner(owner_id, id).await?;
+        self.cancel(id, key).await
+    }
+
+    pub async fn amend_for_user(
+        &self,
+        owner_id: Uuid,
+        id: Uuid,
+        key: &str,
+        quantity: i64,
+        price: Option<i64>,
+    ) -> Result<Order, OmsError> {
+        self.require_owner(owner_id, id).await?;
+        self.amend(id, key, quantity, price).await
+    }
+
+    async fn require_owner(&self, owner_id: Uuid, id: Uuid) -> Result<(), OmsError> {
+        let owns_order: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM oms_orders WHERE owner_id=$1 AND order_id=$2)",
+        )
+        .bind(owner_id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if owns_order {
+            Ok(())
+        } else {
+            Err(OmsError::NotFound)
+        }
     }
 
     pub async fn cancel(&self, id: Uuid, key: &str) -> Result<Order, OmsError> {
@@ -184,7 +321,11 @@ impl Oms {
         identifier(report_id)?;
         if matches!(
             event,
-            Event::Submitted { .. } | Event::CancelRequested | Event::Amended { .. }
+            Event::Submitted { .. }
+                | Event::CancelRequested
+                | Event::Amended { .. }
+                | Event::ReconciliationFlagged { .. }
+                | Event::ReconciliationResolved
         ) {
             return Err(OmsError::Validation(
                 "event is not an execution report".into(),
@@ -193,7 +334,7 @@ impl Oms {
         self.apply(id, &format!("report:{report_id}"), event).await
     }
 
-    async fn apply(&self, id: Uuid, key: &str, event: Event) -> Result<Order, OmsError> {
+    pub(crate) async fn apply(&self, id: Uuid, key: &str, event: Event) -> Result<Order, OmsError> {
         let payload = serde_json::to_value(&event)?;
         let mut tx = self.pool.begin().await?;
         let mut state = lock(&mut tx, id).await?;
@@ -258,6 +399,32 @@ impl Oms {
             .await?;
         tx.commit().await?;
         Ok(state)
+    }
+
+    /// Coordinate reconciliation across processes without holding an order row
+    /// lock during venue I/O. The slot limit leaves pool capacity for writes.
+    pub(crate) async fn reconciliation_lock(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(OwnedSemaphorePermit, Transaction<'static, Postgres>)>, OmsError> {
+        let permit = self
+            .reconciliation_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| OmsError::CorruptHistory)?;
+        let mut tx = self.pool.begin().await?;
+        let bytes: [u8; 8] = id.as_bytes()[..8]
+            .try_into()
+            .map_err(|_| OmsError::CorruptHistory)?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(i64::from_be_bytes(bytes))
+            .fetch_one(&mut *tx)
+            .await?;
+        if !locked {
+            return Ok(None);
+        }
+        Ok(Some((permit, tx)))
     }
 
     /// Replay immutable history under a row lock, repairing derived snapshots.
