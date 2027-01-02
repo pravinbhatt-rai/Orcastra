@@ -15,6 +15,16 @@ pub struct Config {
     pub supabase_url: Option<String>,
     pub supabase_publishable_key: Option<String>,
     pub cors_origin: Option<String>,
+    pub paper: Option<PaperSettings>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PaperSettings {
+    pub symbol: String,
+    pub book_stale_after_ms: u64,
+    pub readiness_timeout_secs: u64,
+    pub event_capacity: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -138,10 +148,24 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         if self.mode == RuntimeMode::Paper {
-            return Err(ConfigError::Invalid(
-                "QE_MODE=paper is disabled until durable simulator, market-data, and OMS orchestration is available"
-                    .into(),
-            ));
+            let paper = self.paper.as_ref().ok_or_else(|| {
+                ConfigError::Invalid("paper settings are required when QE_MODE=paper".into())
+            })?;
+            if paper.symbol.is_empty()
+                || paper.symbol.len() > 20
+                || !paper
+                    .symbol
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() && !byte.is_ascii_lowercase())
+                || !(100..=60_000).contains(&paper.book_stale_after_ms)
+                || !(1..=300).contains(&paper.readiness_timeout_secs)
+                || !(16..=16_384).contains(&paper.event_capacity)
+            {
+                return Err(ConfigError::Invalid(
+                    "paper symbol, freshness, readiness timeout, or event capacity is invalid"
+                        .into(),
+                ));
+            }
         }
         if !matches!(
             self.log_level.to_ascii_lowercase().as_str(),
@@ -287,9 +311,21 @@ database_url = "postgres://qe:qe_dev_only@localhost/quant_execution_engine"
     #[test]
     fn rejects_paper_mode_until_service_orchestration_is_available() {
         let invalid = VALID.replace("simulation", "paper");
-        let error = Config::from_toml(&invalid)
-            .expect_err("paper mode must not silently run without an execution path");
-        assert!(error.to_string().contains("durable simulator"));
+        let error =
+            Config::from_toml(&invalid).expect_err("paper mode requires explicit runtime settings");
+        assert!(error.to_string().contains("paper settings"));
+    }
+
+    #[test]
+    fn accepts_configured_paper_mode_and_rejects_unsafe_symbols() {
+        let paper = format!(
+            "{VALID}\nmode = \"paper\"\n[paper]\nsymbol = \"BTCUSDT\"\nbook_stale_after_ms = 5000\nreadiness_timeout_secs = 30\nevent_capacity = 1024\n"
+        )
+        .replace("mode = \"simulation\"\n", "");
+        let config = Config::from_toml(&paper).expect("paper configuration is valid");
+        assert_eq!(config.mode, RuntimeMode::Paper);
+        let invalid = paper.replace("BTCUSDT", "BTC/USDT");
+        assert!(Config::from_toml(&invalid).is_err());
     }
 
     #[test]

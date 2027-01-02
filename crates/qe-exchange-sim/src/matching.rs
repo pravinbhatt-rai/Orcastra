@@ -37,6 +37,10 @@ pub(crate) struct Execution {
 }
 pub(crate) struct Engine(*mut c_void);
 
+// The engine has no internal concurrency; Simulator access is serialized by
+// the caller before it is moved between worker threads.
+unsafe impl Send for Engine {}
+
 impl Engine {
     pub fn new() -> Option<Self> {
         // The C++ bridge owns the allocation until Engine is dropped.

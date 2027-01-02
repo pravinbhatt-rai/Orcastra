@@ -1,6 +1,10 @@
+use qe_market_data::binance::BinanceSpot;
 use qe_oms::Oms;
-use qe_service::{application, auth::SupabaseAuth, config::Config, error::ServiceError};
-use std::{env, path::PathBuf};
+use qe_paper::{PaperRuntime, PaperRuntimeConfig};
+use qe_service::{
+    application_with_executor, auth::SupabaseAuth, config::Config, error::ServiceError,
+};
+use std::{env, path::PathBuf, sync::Arc};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -40,12 +44,47 @@ async fn main() -> Result<(), ServiceError> {
         startup_reconciliation_candidates = candidates,
         "OMS recovery complete"
     );
-    let app = application(oms.clone(), auth, cors_origin);
+    let paper_runtime = if config.mode == qe_service::config::RuntimeMode::Paper {
+        let settings = config
+            .paper
+            .as_ref()
+            .ok_or_else(|| ServiceError::Configuration("paper settings are required".into()))?;
+        let symbols = vec![settings.symbol.clone()];
+        let adapter = BinanceSpot::discover(&symbols).await.map_err(|error| {
+            ServiceError::Configuration(format!(
+                "could not initialize public Binance paper feed: {error}"
+            ))
+        })?;
+        let instrument = adapter.instrument(&settings.symbol).map_err(|error| {
+            ServiceError::Configuration(format!("could not load paper instrument rules: {error}"))
+        })?;
+        let runtime_config = PaperRuntimeConfig {
+            symbol: settings.symbol.clone(),
+            instrument: instrument.clone(),
+            book_stale_after_ms: settings.book_stale_after_ms,
+            readiness_timeout_secs: settings.readiness_timeout_secs,
+            event_capacity: settings.event_capacity,
+        };
+        Some(PaperRuntime::start(oms.clone(), Arc::new(adapter), runtime_config).await?)
+    } else {
+        None
+    };
+    let executor = paper_runtime
+        .as_ref()
+        .map(|runtime| Arc::new(runtime.handle()) as Arc<dyn qe_oms::OrderExecutor>);
+    let app = application_with_executor(oms.clone(), auth, cors_origin, executor);
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(address = %config.bind_addr, mode = ?config.mode, "service listening");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
+    if let Some(runtime) = paper_runtime {
+        if let Err(error) = runtime.shutdown().await {
+            tracing::error!(%error, "paper runtime shutdown failed");
+            oms.close().await;
+            return Err(error.into());
+        }
+    }
     oms.close().await;
     result?;
     Ok(())

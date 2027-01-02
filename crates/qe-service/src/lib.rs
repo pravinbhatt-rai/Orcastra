@@ -11,6 +11,7 @@ use axum::{
 };
 use qe_oms::Oms;
 use serde::Serialize;
+use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 pub fn router() -> Router {
@@ -19,10 +20,26 @@ pub fn router() -> Router {
 
 /// Construct the application only after Oms::open has completed.
 pub fn application(oms: Oms, auth: auth::SupabaseAuth, cors_origin: HeaderValue) -> Router {
+    application_with_executor(oms, auth, cors_origin, None)
+}
+
+pub fn application_with_executor(
+    oms: Oms,
+    auth: auth::SupabaseAuth,
+    cors_origin: HeaderValue,
+    executor: Option<Arc<dyn qe_oms::OrderExecutor>>,
+) -> Router {
     let readiness = Router::new()
         .route("/ready", get(ready))
-        .with_state(oms.clone());
-    let orders = qe_oms::authenticated_order_routes(oms).layer(middleware::from_fn_with_state(
+        .with_state(ReadinessState {
+            oms: oms.clone(),
+            executor: executor.clone(),
+        });
+    let routes = match executor {
+        Some(executor) => qe_oms::authenticated_order_routes_with_executor(oms, executor),
+        None => qe_oms::authenticated_order_routes(oms),
+    };
+    let orders = routes.layer(middleware::from_fn_with_state(
         auth,
         auth::require_authenticated_user,
     ));
@@ -39,10 +56,21 @@ struct Readiness {
     status: &'static str,
 }
 
+#[derive(Clone)]
+struct ReadinessState {
+    oms: Oms,
+    executor: Option<Arc<dyn qe_oms::OrderExecutor>>,
+}
+
 async fn ready(
-    axum::extract::State(oms): axum::extract::State<Oms>,
+    axum::extract::State(state): axum::extract::State<ReadinessState>,
 ) -> (StatusCode, Json<Readiness>) {
-    if oms.check_database().await.is_ok() {
+    if state.oms.check_database().await.is_ok()
+        && state
+            .executor
+            .as_ref()
+            .map_or(true, |executor| executor.is_ready())
+    {
         (StatusCode::OK, Json(Readiness { status: "ready" }))
     } else {
         (

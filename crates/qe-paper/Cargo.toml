@@ -1,0 +1,18 @@
+[package]
+name = "qe-paper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+qe-exchange-sim = { path = "../qe-exchange-sim" }
+qe-market-data = { path = "../qe-market-data" }
+qe-oms = { path = "../qe-oms" }
+qe-order-book = { path = "../qe-order-book" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

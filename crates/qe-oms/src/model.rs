@@ -118,6 +118,16 @@ pub enum OmsError {
     Transition(Status),
     #[error("persisted history is inconsistent")]
     CorruptHistory,
+    #[error("paper execution is not currently available")]
+    ExecutionUnavailable,
+    #[error("operation is unsupported for paper orders")]
+    PaperUnsupported,
+    #[error("paper runtime is already active")]
+    PaperRuntimeBusy,
+    #[error("paper run configuration does not match the durable run")]
+    PaperConfigurationMismatch,
+    #[error("paper execution journal has diverged")]
+    PaperDiverged,
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
     #[error("serialization failed")]

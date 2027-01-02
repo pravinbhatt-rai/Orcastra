@@ -12,4 +12,6 @@ pub enum ServiceError {
     Auth(#[from] crate::auth::AuthInitError),
     #[error("HTTP listener failed: {0}")]
     Bind(#[from] std::io::Error),
+    #[error("paper runtime failed: {0}")]
+    Paper(#[from] qe_paper::PaperError),
 }

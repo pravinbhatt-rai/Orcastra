@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 qe-oms = { path = "../qe-oms" }
+qe-market-data = { path = "../qe-market-data" }
+qe-paper = { path = "../qe-paper" }
 url.workspace = true
 axum.workspace = true
 serde.workspace = true

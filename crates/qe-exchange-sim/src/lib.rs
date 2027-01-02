@@ -4,10 +4,12 @@ mod oms_delivery;
 use matching::Engine;
 pub use oms_delivery::{DeliveryOutcome, OmsDelivery};
 use qe_oms::Side;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub execution_delay_ms: u64,
     pub acknowledgement_delay_ms: u64,
@@ -35,7 +37,8 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Order {
     pub id: u64,
     pub owner: u64,
@@ -45,7 +48,8 @@ pub struct Order {
     pub quantity: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Market {
     pub bid: i64,
     pub ask: i64,
@@ -55,7 +59,8 @@ pub struct Market {
     pub volatility_ticks: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Fault {
     None,
     Reject,
@@ -67,14 +72,16 @@ pub enum Fault {
     OutOfOrder { extra_ms: u64 },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
     Market(Market),
     Submit { order: Order, fault: Fault },
     Cancel { id: u64, fault: Fault },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExchangeError {
     RateLimited,
     Unavailable,
@@ -85,7 +92,8 @@ pub enum ExchangeError {
     Rejected,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Report {
     Accepted {
         id: u64,
@@ -99,6 +107,7 @@ pub enum Report {
         fill_id: String,
         price: i64,
         quantity: u64,
+        #[serde(with = "i128_string")]
         fee_units: i128,
         slippage_ticks: i64,
     },
@@ -123,7 +132,8 @@ impl Report {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delivery {
     pub at_ms: u64,
     pub report: Report,
@@ -227,6 +237,14 @@ impl Simulator {
             at_ms.checked_add(delay).ok_or(SimError::Overflow)?,
             Action::Command(command),
         )
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    pub fn next_event_time(&self) -> Option<u64> {
+        self.queue.first_key_value().map(|((at, _), _)| *at)
     }
 
     /// Advance virtual time and return deliveries in deterministic time/FIFO order.
@@ -553,6 +571,27 @@ impl Simulator {
                 )?;
             }
         }
+
         Ok(())
+    }
+}
+
+mod i128_string {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
     }
 }

@@ -2,7 +2,8 @@ use crate::{decimal, MarketDataError, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstrumentSpec {
     pub symbol: String,
     pub price_scale: u8,

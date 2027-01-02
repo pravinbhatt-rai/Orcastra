@@ -14,6 +14,7 @@ const MIGRATION: &str = include_str!("../../../db/migrations/0002_order_manageme
 const LEDGER: &str = include_str!("../../../db/migrations/0001_schema_migrations.sql");
 const OWNERSHIP: &str = include_str!("../../../db/migrations/0003_supabase_users.sql");
 const RUNTIME_ROLE: &str = include_str!("../../../db/migrations/0004_runtime_role.sql");
+const PAPER: &str = include_str!("../../../db/migrations/0005_paper_execution.sql");
 
 #[derive(Clone)]
 pub struct Oms {
@@ -112,6 +113,7 @@ impl Oms {
             ("0002_order_management", MIGRATION),
             ("0003_supabase_users", OWNERSHIP),
             ("0004_runtime_role", RUNTIME_ROLE),
+            ("0005_paper_execution", PAPER),
         ] {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM qe_schema_migrations WHERE version=$1)",
@@ -134,7 +136,7 @@ impl Oms {
     }
 
     pub async fn submit(&self, request: SubmitOrder) -> Result<Order, OmsError> {
-        self.submit_for_owner(request, None).await
+        self.submit_for_owner(request, None, None).await
     }
 
     pub async fn submit_for_user(
@@ -142,13 +144,24 @@ impl Oms {
         request: SubmitOrder,
         owner_id: Uuid,
     ) -> Result<Order, OmsError> {
-        self.submit_for_owner(request, Some(owner_id)).await
+        self.submit_for_owner(request, Some(owner_id), None).await
+    }
+
+    pub async fn submit_for_paper_user(
+        &self,
+        request: SubmitOrder,
+        owner_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Order, OmsError> {
+        self.submit_for_owner(request, Some(owner_id), Some(run_id))
+            .await
     }
 
     async fn submit_for_owner(
         &self,
         request: SubmitOrder,
         owner_id: Option<Uuid>,
+        execution_run_id: Option<Uuid>,
     ) -> Result<Order, OmsError> {
         request.validate()?;
         let id = Uuid::new_v4();
@@ -156,12 +169,12 @@ impl Oms {
         let state = Order::initial(id, request.clone(), at)?;
         let mut tx = self.pool.begin().await?;
         let query = if owner_id.is_some() {
-            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state) \
-             VALUES($1,$2,$3,$4,$5,1,$6) \
+            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state,execution_mode,execution_run_id) \
+             VALUES($1,$2,$3,$4,$5,1,$6,$7,$8) \
              ON CONFLICT (owner_id,client_order_id) WHERE owner_id IS NOT NULL DO NOTHING"
         } else {
-            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state) \
-             VALUES($1,$2,$3,$4,$5,1,$6) \
+            "INSERT INTO oms_orders(order_id,owner_id,client_order_id,venue,original_request,version,state,execution_mode,execution_run_id) \
+             VALUES($1,$2,$3,$4,$5,1,$6,$7,$8) \
              ON CONFLICT (client_order_id) WHERE owner_id IS NULL DO NOTHING"
         };
         let inserted = sqlx::query(query)
@@ -171,14 +184,20 @@ impl Oms {
             .bind(&request.venue)
             .bind(Json(&request))
             .bind(Json(&state))
+            .bind(if execution_run_id.is_some() {
+                "paper"
+            } else {
+                "manual"
+            })
+            .bind(execution_run_id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
         if inserted == 0 {
             let query = if owner_id.is_some() {
-                "SELECT original_request,state FROM oms_orders WHERE owner_id=$1 AND client_order_id=$2"
+                "SELECT original_request,state,execution_mode,execution_run_id FROM oms_orders WHERE owner_id=$1 AND client_order_id=$2"
             } else {
-                "SELECT original_request,state FROM oms_orders WHERE owner_id IS NULL AND client_order_id=$1"
+                "SELECT original_request,state,execution_mode,execution_run_id FROM oms_orders WHERE owner_id IS NULL AND client_order_id=$1"
             };
             let mut query = sqlx::query(query);
             if let Some(owner_id) = owner_id {
@@ -189,7 +208,17 @@ impl Oms {
                 .fetch_one(&mut *tx)
                 .await?;
             let original: Json<SubmitOrder> = row.try_get("original_request")?;
-            if original.0 != request {
+            let prior_mode: String = row.try_get("execution_mode")?;
+            let prior_run: Option<Uuid> = row.try_get("execution_run_id")?;
+            if original.0 != request
+                || prior_mode
+                    != if execution_run_id.is_some() {
+                        "paper"
+                    } else {
+                        "manual"
+                    }
+                || prior_run != execution_run_id
+            {
                 return Err(OmsError::Conflict);
             }
             let existing: Json<Order> = row.try_get("state")?;
@@ -210,6 +239,10 @@ impl Oms {
 
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+
+    pub(crate) fn pool(&self) -> PgPool {
+        self.pool.clone()
     }
 
     pub async fn check_database(&self) -> Result<(), OmsError> {
@@ -317,6 +350,17 @@ impl Oms {
         self.cancel(id, key).await
     }
 
+    pub async fn cancel_for_paper_user(
+        &self,
+        owner_id: Uuid,
+        run_id: Uuid,
+        id: Uuid,
+        key: &str,
+    ) -> Result<Order, OmsError> {
+        self.require_paper_owner(owner_id, run_id, id).await?;
+        self.cancel(id, key).await
+    }
+
     pub async fn amend_for_user(
         &self,
         owner_id: Uuid,
@@ -335,6 +379,28 @@ impl Oms {
         )
         .bind(owner_id)
         .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if owns_order {
+            Ok(())
+        } else {
+            Err(OmsError::NotFound)
+        }
+    }
+
+    async fn require_paper_owner(
+        &self,
+        owner_id: Uuid,
+        run_id: Uuid,
+        id: Uuid,
+    ) -> Result<(), OmsError> {
+        let owns_order: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM oms_orders \
+             WHERE owner_id=$1 AND order_id=$2 AND execution_mode='paper' AND execution_run_id=$3)",
+        )
+        .bind(owner_id)
+        .bind(id)
+        .bind(run_id)
         .fetch_one(&self.pool)
         .await?;
         if owns_order {

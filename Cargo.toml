@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qe-core", "crates/qe-service", "crates/qe-market-data", "crates/qe-order-book", "crates/qe-oms", "crates/qe-exchange-sim"]
+members = ["crates/qe-core", "crates/qe-service", "crates/qe-market-data", "crates/qe-order-book", "crates/qe-oms", "crates/qe-exchange-sim", "crates/qe-paper"]
 
 [workspace.package]
 edition = "2021"

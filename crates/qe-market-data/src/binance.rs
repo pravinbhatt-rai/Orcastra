@@ -248,6 +248,10 @@ impl BinanceSpot {
             .ok_or_else(|| MarketDataError::InvalidInstrument(format!("unknown symbol {symbol}")))
     }
 
+    pub fn instrument(&self, symbol: &str) -> Result<&InstrumentSpec> {
+        self.spec(symbol)
+    }
+
     pub fn normalize(&self, text: &str, received_at: u64) -> Result<MarketEvent> {
         let combined: Combined = serde_json::from_str(text)
             .map_err(|e| MarketDataError::InvalidMessage(e.to_string()))?;

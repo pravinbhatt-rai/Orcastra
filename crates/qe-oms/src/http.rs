@@ -3,6 +3,7 @@ use crate::{
     model::{identifier, OmsError, Order, RecordedEvent, SubmitOrder},
     Oms,
 };
+use async_trait::async_trait;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -12,25 +13,56 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Returns handlers only. No listener or standalone HTTP service is started.
 pub fn order_routes(oms: Oms) -> Router {
-    routes(oms, false)
+    routes(oms, false, None)
 }
 
 /// Returns handlers that require a verified user ID in request extensions.
 pub fn authenticated_order_routes(oms: Oms) -> Router {
-    routes(oms, true)
+    routes(oms, true, None)
+}
+
+pub fn authenticated_order_routes_with_executor(
+    oms: Oms,
+    executor: Arc<dyn OrderExecutor>,
+) -> Router {
+    routes(oms, true, Some(executor))
+}
+
+#[async_trait]
+pub trait OrderExecutor: Send + Sync {
+    fn is_ready(&self) -> bool;
+
+    async fn submit(&self, user_id: Uuid, request: SubmitOrder) -> Result<Order, OmsError>;
+
+    async fn cancel(&self, user_id: Uuid, id: Uuid, key: &str) -> Result<Order, OmsError>;
+
+    async fn amend(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        key: &str,
+        quantity: i64,
+        price: Option<i64>,
+    ) -> Result<Order, OmsError>;
 }
 
 #[derive(Clone)]
 struct OrderRouteState {
     oms: Oms,
     authentication_required: bool,
+    executor: Option<Arc<dyn OrderExecutor>>,
 }
 
-fn routes(oms: Oms, authentication_required: bool) -> Router {
+fn routes(
+    oms: Oms,
+    authentication_required: bool,
+    executor: Option<Arc<dyn OrderExecutor>>,
+) -> Router {
     Router::new()
         .route("/orders", post(submit).get(list))
         .route("/orders/{id}", get(order).delete(delete_order))
@@ -41,6 +73,7 @@ fn routes(oms: Oms, authentication_required: bool) -> Router {
         .with_state(OrderRouteState {
             oms,
             authentication_required,
+            executor,
         })
 }
 
@@ -65,6 +98,13 @@ impl IntoResponse for ApiError {
                 OmsError::Conflict | OmsError::Transition(_) => {
                     (StatusCode::CONFLICT, "order conflict")
                 }
+                OmsError::PaperUnsupported => {
+                    (StatusCode::CONFLICT, "operation unsupported in paper mode")
+                }
+                OmsError::ExecutionUnavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "paper execution unavailable",
+                ),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "order processing failed"),
             },
         };
@@ -110,6 +150,9 @@ async fn submit(
     Json(request): Json<SubmitOrder>,
 ) -> Result<Json<Order>, ApiError> {
     let user_id = user_id(state.authentication_required, user)?;
+    if let (Some(executor), Some(user_id)) = (&state.executor, user_id) {
+        return Ok(Json(executor.submit(user_id, request).await?));
+    }
     let order = match user_id {
         Some(user_id) => state.oms.submit_for_user(request, user_id).await?,
         None => state.oms.submit(request).await?,
@@ -152,6 +195,9 @@ async fn cancel(
 ) -> Result<Json<Order>, ApiError> {
     identifier(&request.key)?;
     let user_id = user_id(state.authentication_required, user)?;
+    if let (Some(executor), Some(user_id)) = (&state.executor, user_id) {
+        return Ok(Json(executor.cancel(user_id, id, &request.key).await?));
+    }
     let order = match user_id {
         Some(user_id) => state.oms.cancel_for_user(user_id, id, &request.key).await?,
         None => state.oms.cancel(id, &request.key).await?,
@@ -172,6 +218,9 @@ async fn delete_order(
         .unwrap_or_else(|| "delete".into());
     identifier(&key)?;
     let user_id = user_id(state.authentication_required, user)?;
+    if let (Some(executor), Some(user_id)) = (&state.executor, user_id) {
+        return Ok(Json(executor.cancel(user_id, id, &key).await?));
+    }
     let order = match user_id {
         Some(user_id) => state.oms.cancel_for_user(user_id, id, &key).await?,
         None => state.oms.cancel(id, &key).await?,
@@ -187,6 +236,13 @@ async fn amend(
 ) -> Result<Json<Order>, ApiError> {
     identifier(&request.key)?;
     let user_id = user_id(state.authentication_required, user)?;
+    if let (Some(executor), Some(user_id)) = (&state.executor, user_id) {
+        return Ok(Json(
+            executor
+                .amend(user_id, id, &request.key, request.quantity, request.price)
+                .await?,
+        ));
+    }
     let order = match user_id {
         Some(user_id) => {
             state

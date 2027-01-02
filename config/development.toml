@@ -3,3 +3,9 @@ log_level = "info"
 mode = "simulation"
 database_url = "postgres://qe:qe_dev_only@127.0.0.1:5432/quant_execution_engine"
 cors_origin = "http://localhost:3000"
+
+[paper]
+symbol = "BTCUSDT"
+book_stale_after_ms = 5000
+readiness_timeout_secs = 30
+event_capacity = 1024
